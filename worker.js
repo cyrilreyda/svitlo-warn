@@ -23,16 +23,18 @@
  * Cron Triggers: щохвилини (основний) і кожні 5 хв — рядок як у CONFIG.MONITOR_CRON (перевірка каналу-джерела).
  * Вебхук: allowed_updates = ["channel_post","message","callback_query"].
  *
- * Джерела (CONFIG.SOURCES, data/<REGION>.json, оновлюються ~кожні 5 хв):
- *   основне — https://github.com/uapowerguardkit/outage-data-ua
- *   резервне — https://github.com/Baskerville42/outage-data-ua (береться, якщо основне не оновлювалося
- *   довше за SOURCE_FALLBACK_MINUTES, не завантажилося або не має графіка на сьогодні)
+ * Джерела (CONFIG.SOURCES):
+ *   основне — https://github.com/uapowerguardkit/outage-data-ua (data/<REGION>.json, оновлюється ~кожні 5 хв)
+ *   резервне (лише Київ) — текстові пости з графіком у каналі https://t.me/esvitlo_kyiv_ua; читається, лише якщо
+ *   основне не оновлювалося довше за SOURCE_FALLBACK_MINUTES, не завантажилося або не має графіка на сьогодні,
+ *   і використовується для тих днів, де в каналі новіший і відмінний графік
  *
  * Змінні середовища (Settings → Variables and Secrets):
  *   QUEUE       — черга, напр. 18.1 (за замовчуванням CONFIG.QUEUE_LABEL)
  *   REGION      — kyiv, kyiv-region, dnipro або odesa (за замовчуванням CONFIG.REGION)
  *   PUBLIC_URL  — адреса цього воркера, напр. https://svitlo-warn.<акаунт>.workers.dev (для посилань у календар)
  *   EMERGENCY_SOURCE — (необов'язково) канал новин про аварійні відключення; порожнє значення — не стежити
+ *   SCHEDULE_CHANNEL — (необов'язково) резервний канал з текстовим графіком; '-' — вимкнути
  *   BOT_TOKEN   — секрет, токен бота від @BotFather
  *   CHANNEL_ID  — @username каналу або числовий id (-100…)
  *   WEBHOOK_SECRET — секрет для вебхука Telegram (латиниця, цифри, _ і -), див. setWebhook
@@ -49,11 +51,12 @@
 // Черга, регіон і адресу воркера краще задавати змінними QUEUE, REGION, PUBLIC_URL (див. applyEnv):
 // тоді нову версію коду можна вставляти без правок.
 const CONFIG = {
-  // Джерела графіка в порядку пріоритету (формат JSON однаковий). Наступне беремо, лише якщо попереднє непридатне.
-  // Файл даних: <base>/data/<REGION>.json, картинка: <base>/images/<REGION>/gpv-<черга через дефіс>-emergency.png
+  // Джерела графіка в порядку пріоритету (див. loadBestSchedule).
+  // base — репозиторій outage-data-ua: дані <base>/data/<REGION>.json, картинка <base>/images/<REGION>/gpv-<черга через дефіс>-emergency.png
+  // channel — публічний Telegram-канал з текстовими постами графіка (без картинки); regions — для яких регіонів
   SOURCES: [
     { name: 'uapowerguardkit', base: 'https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main' },
-    { name: 'Baskerville42', base: 'https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main' },
+    { name: '@esvitlo_kyiv_ua', channel: 'esvitlo_kyiv_ua', regions: ['kyiv'] },
   ],
   REGION: 'kyiv',              // kyiv | kyiv-region | dnipro | odesa
   SOURCE_FALLBACK_MINUTES: 20, // джерело вважається таким, що не оновлюється, якщо lastUpdated старіший за стільки хвилин
@@ -537,6 +540,7 @@ function pinnedCaption(today, tomorrow, todayDate, tomorrowDate, changedMs, mode
     '',
     subscribeLine(),
     `🔄 Графік змінювався: ${fmtStamp(changedMs)}`,
+    ...(activeSource.channel ? [`🖼 Картинка може бути застарілою: графік у тексті взято з каналу @${activeSource.channel}`] : []),
   ].join('\n');
 }
 
@@ -573,10 +577,11 @@ async function sendAdmin(env, text, extra = {}) {
   }
 }
 
-// Картинка — з того джерела, з якого взято графік у цьому циклі (див. loadBestSchedule)
+// Картинка — з того джерела, з якого взято графік у цьому циклі (див. loadBestSchedule).
+// У каналу картинки немає: новий закріплений пост бере її з основного джерела, а наявний змінює лише підпис.
 let activeSource = CONFIG.SOURCES[0];
 const imageUrl = (ver) =>
-  `${activeSource.base}/images/${CONFIG.REGION}/gpv-${CONFIG.QUEUE_LABEL.replace('.', '-')}-emergency.png?v=${ver}`;
+  `${(activeSource.base ? activeSource : CONFIG.SOURCES.find((s) => s.base)).base}/images/${CONFIG.REGION}/gpv-${CONFIG.QUEUE_LABEL.replace('.', '-')}-emergency.png?v=${ver}`;
 const dataUrl = (source) => `${source.base}/data/${CONFIG.REGION}.json`;
 const isGone = (d) => /message to edit not found|MESSAGE_ID_INVALID|message not found/i.test(d?.description || '');
 const notModified = (d) => /message is not modified/i.test(d?.description || '');
@@ -597,6 +602,7 @@ const isRateLimited = (d) => d?.error_code === 429;
 
 // Оновлення картинки й підпису. Повертає: 'ok' | 'gone' | 'caption-only' | 'retry' (Telegram просить зачекати)
 async function editPinned(env, messageId, caption, ver) {
+  if (!activeSource.base) return editPinnedCaption(env, messageId, caption, 'ok');
   const r = await tg(env, 'editMessageMedia', {
     chat_id: env.CHANNEL_ID, message_id: messageId,
     media: { type: 'photo', media: imageUrl(ver), caption, parse_mode: 'HTML' },
@@ -606,10 +612,14 @@ async function editPinned(env, messageId, caption, ver) {
   if (isRateLimited(r)) return 'retry';
   // картинку не вдалося підвантажити — оновлюємо хоча б текст
   console.warn(`editMessageMedia: ${r.description}`);
+  return editPinnedCaption(env, messageId, caption, 'caption-only');
+}
+
+async function editPinnedCaption(env, messageId, caption, okResult) {
   const c = await tg(env, 'editMessageCaption', {
     chat_id: env.CHANNEL_ID, message_id: messageId, caption, parse_mode: 'HTML',
   });
-  if (c.ok || notModified(c)) return 'caption-only';
+  if (c.ok || notModified(c)) return okResult;
   if (isGone(c)) return 'gone';
   if (isRateLimited(c)) return 'retry';
   throw new Error(`Telegram editMessageCaption: ${c.description}`);
@@ -654,41 +664,183 @@ async function loadSchedule(url) {
   return JSON.parse(text);
 }
 
-// Бере перше придатне джерело з CONFIG.SOURCES: завантажилося, оновлювалося не пізніше ніж
-// SOURCE_FALLBACK_MINUTES тому і має графік черги на сьогодні. Якщо придатних немає — найкраще з наявних
-// (з графіком на сьогодні, найсвіжіше), щоб detectProblem повідомив адміну про проблему.
-// Повертає { source, json, loadError, days, reasons } — reasons: чому відкинуто джерела перед обраним.
-async function loadBestSchedule(nowMs) {
+// ---------- резервне джерело: текстові пости з графіком у Telegram-каналі ----------
+// Формат постів (напр. @esvitlo_kyiv_ua):
+//   💡Графік відключення світла на завтра / Оновлений графік відключення світла на сьогодні
+//   📆Субота, 05.12.2026
+//   Група 18: 06:00-09:30, 14:30-20:30
+// "Група N" відповідає черзі N.1 у JSON (або N.M, якщо канал пише підчергу).
+
+const SCHED_POST = /графік\S*\s+(\S+\s+){0,2}відключен/i;
+const GROUP_LINE = /Груп[аи]\s+(\d+(?:\.\d+)?)\s*[:\-–—]\s*([^\n]*)/gi;
+const NO_OUTAGES = /немає|не\s+заплановано|без\s+відключень|світло\s+буде/i;
+
+// Розбір одного поста. Повертає { id, date: {y,m,d}, intervals: [[startMin, endMin], ...] } для нашої черги або null
+export function parseSchedulePost(text, postMs, queueLabel = CONFIG.QUEUE_LABEL) {
+  if (!SCHED_POST.test(text)) return null;
+  const dm = text.match(/(\d{1,2})\.(\d{1,2})\.(\d{4})/);
+  if (!dm) return null;
+  const date = { y: +dm[3], m: +dm[2], d: +dm[1] };
+  // захист від помилок каналу: "на завтра" з датою, що не є завтрашньою відносно часу поста (і навпаки)
+  if (Number.isFinite(postMs)) {
+    const postDay = dateId(kyivDate(postMs));
+    const id = dateId(date);
+    const head = text.slice(0, dm.index);
+    if (/на\s+завтра/i.test(head) && id !== dateId(addDays(kyivDate(postMs), 1))) return null;
+    if (/на\s+сьогодні/i.test(head) && id !== postDay) return null;
+    if (id < postDay || id > dateId(addDays(kyivDate(postMs), 1))) return null;
+  }
+  let lines = 0, intervals = null;
+  for (const g of text.matchAll(GROUP_LINE)) {
+    lines++;
+    const group = g[1];
+    if (group !== queueLabel && `${group}.1` !== queueLabel) continue;
+    const times = [...g[2].matchAll(/(\d{1,2}):(\d{2})\s*[-–—]\s*(\d{1,2}):(\d{2})/g)];
+    if (!times.length && !NO_OUTAGES.test(g[2])) return null; // рядок нашої черги не розпізнано
+    intervals = times.map((t) => [
+      Math.floor((+t[1] * 60 + +t[2]) / 30) * 30,
+      Math.ceil((+t[3] * 60 + +t[4]) / 30) * 30,
+    ]);
+  }
+  if (lines < 2 || !intervals) return null;
+  return { date, intervals };
+}
+
+// Інтервали дня → слоти у форматі JSON-джерела ("1".."24": yes/no/first/second)
+function intervalsToSlots(intervals) {
+  const off = new Array(48).fill(false);
+  for (const [a, b] of intervals) for (let i = a / 30; i < Math.min(b / 30, 48); i++) off[i] = true;
+  const slots = {};
+  for (let h = 0; h < 24; h++) {
+    const [x, y] = [off[2 * h], off[2 * h + 1]];
+    slots[String(h + 1)] = x && y ? 'no' : x ? 'first' : y ? 'second' : 'yes';
+  }
+  return slots;
+}
+
+// Читає сторінки t.me/s/<канал> до початку вчорашнього дня (не більше 5) і збирає графік у форматі JSON-джерела.
+// Для кожної дати береться найновіший пост. dayTimes — час поста, з якого взято кожен день.
+async function loadChannelSchedule(channel, nowMs) {
+  const today = kyivDate(nowMs);
+  const untilMs = kyivWallToUtc(today.y, today.m, today.d, 0) - 12 * 3600000;
+  const best = new Map(); // dateId → { id, postMs, parsed }
+  let before = null;
+  for (let page = 0; page < 5; page++) {
+    const res = await fetch(`https://t.me/s/${channel}${before ? `?before=${before}` : ''}`, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; svitlo-warn)', 'Accept-Language': 'uk,en;q=0.8' },
+    });
+    if (!res.ok) throw new Error(`t.me/s/${channel}: HTTP ${res.status}`);
+    const posts = parseChannelHtml(await res.text(), channel);
+    if (!posts.length) {
+      if (page === 0) throw new Error(`t.me/s/${channel}: жодного поста не розпізнано`);
+      break;
+    }
+    for (const p of posts) {
+      const parsed = parseSchedulePost(p.text, p.date);
+      if (!parsed) continue;
+      const id = dateId(parsed.date);
+      const cur = best.get(id);
+      if (!cur || p.id > cur.id) best.set(id, { id: p.id, postMs: p.date, parsed });
+    }
+    const minId = Math.min(...posts.map((p) => p.id));
+    const oldest = Math.min(...posts.filter((p) => p.date).map((p) => p.date));
+    if (!Number.isFinite(oldest) || oldest < untilMs || minId <= 1) break;
+    before = minId;
+  }
+  const data = {}, dayTimes = {};
+  for (const [id, { postMs, parsed }] of best) {
+    if (id < dateId(today)) continue; // минулі дні не потрібні й не повинні робити канал "джерелом"
+    const { y, m, d } = parsed.date;
+    data[String(kyivWallToUtc(y, m, d, 0) / 1000)] = { [CONFIG.QUEUE]: intervalsToSlots(parsed.intervals) };
+    dayTimes[id] = postMs;
+  }
+  return { json: { lastUpdated: new Date(nowMs).toISOString(), fact: { data } }, dayTimes };
+}
+
+// Кеш графіка з каналу (D1, 3 хв): t.me не смикаємо щохвилини, і менше CPU на розбір сторінок
+async function loadChannelCached(env, source, nowMs) {
+  const key = `chan_sched:${source.channel}:${CONFIG.QUEUE}`;
+  if (env?.DB) {
+    await ensureTables(env.DB);
+    try {
+      const c = JSON.parse((await kvGet(env.DB, key)) || 'null');
+      if (c && nowMs - c.at < 3 * 60000) return c.v;
+    } catch (_) { /* зіпсований кеш — читаємо заново */ }
+  }
+  const v = await loadChannelSchedule(source.channel, nowMs);
+  if (env?.DB) await kvSet(env.DB, key, JSON.stringify({ at: nowMs, v }));
+  return v;
+}
+
+// "05.12.2026 09:59" (київський час) → UTC мс
+function parseKyivStamp(s) {
+  const m = String(s || '').match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})\s+(\d{1,2}):(\d{2})/);
+  return m ? kyivWallToUtc(+m[3], +m[2], +m[1], +m[4] * 60 + +m[5]) : NaN;
+}
+
+const activeSources = () => CONFIG.SOURCES.filter((s) => !s.disabled && (!s.regions || s.regions.includes(CONFIG.REGION)));
+
+async function loadSourceEntry(env, source, nowMs, todayId) {
+  let json = null, loadError = null, dayTimes = null;
+  try {
+    if (source.channel) ({ json, dayTimes } = await loadChannelCached(env, source, nowMs));
+    else json = await loadSchedule(dataUrl(source));
+  } catch (e) {
+    loadError = e.message;
+  }
+  const days = json ? parseDays(json) : [];
+  const updated = Date.parse(json?.lastUpdated);
+  const hasToday = days.some((d) => d.id === todayId);
+  // час останньої зміни даних: у JSON — fact.update (час оновлення графіка ДТЕК), у каналі — час поста
+  const stamp = parseKyivStamp(json?.fact?.update);
+  const dataMs = Number.isFinite(stamp) ? stamp : Number.isFinite(updated) ? updated : 0;
+  let reason = null;
+  if (loadError) reason = `не завантажується (${loadError})`;
+  else if (!Number.isFinite(updated)) reason = 'немає часу оновлення';
+  else if (!source.channel && nowMs - updated > CONFIG.SOURCE_FALLBACK_MINUTES * 60000) reason = `не оновлювалося з ${fmtStamp(updated)}`;
+  else if (!hasToday) reason = source.channel ? 'немає поста з графіком на сьогодні' : 'немає графіка на сьогодні';
+  return { source, json, loadError, days, dayTimes, dataMs, updated: Number.isFinite(updated) ? updated : 0, hasToday, reason };
+}
+
+// Перше свіже JSON-джерело (оновлювалося не пізніше ніж SOURCE_FALLBACK_MINUTES тому, має графік на сьогодні)
+// береться повністю, канал тоді не читається. Інакше дні збираються з усіх джерел, що завантажилися:
+// кожен день — з пріоритетнішого джерела, якщо інше не має новішої І відмінної версії цього дня.
+// Так застаріле основне джерело з тим самим графіком, що й у каналі, лишається основним.
+// Повертає { source, json, loadError, days, reasons } — source визначає картинку (у каналу її немає).
+async function loadBestSchedule(nowMs, env = null) {
   const todayId = dateId(kyivDate(nowMs));
   const tried = [];
-  for (const source of CONFIG.SOURCES) {
-    let json = null, loadError = null;
-    try {
-      json = await loadSchedule(dataUrl(source));
-    } catch (e) {
-      loadError = e.message;
-    }
-    const days = json ? parseDays(json) : [];
-    const updated = Date.parse(json?.lastUpdated);
-    const hasToday = days.some((d) => d.id === todayId);
-    let reason = null;
-    if (loadError) reason = `не завантажується (${loadError})`;
-    else if (!Number.isFinite(updated)) reason = 'немає часу оновлення';
-    else if (nowMs - updated > CONFIG.SOURCE_FALLBACK_MINUTES * 60000) reason = `не оновлювалося з ${fmtStamp(updated)}`;
-    else if (!hasToday) reason = 'немає графіка на сьогодні';
-    const entry = { source, json, loadError, days, updated: Number.isFinite(updated) ? updated : 0, hasToday, reason };
-    if (!reason) return { ...entry, reasons: tried.map((t) => `${t.source.name}: ${t.reason}`) };
+  for (const source of activeSources()) {
+    const entry = await loadSourceEntry(env, source, nowMs, todayId);
+    if (!entry.reason && !source.channel) return { ...entry, reasons: tried.map((t) => `${t.source.name}: ${t.reason}`) };
     tried.push(entry);
   }
-  const reasons = tried.map((t) => `${t.source.name}: ${t.reason}`);
-  const best = tried.filter((t) => t.json).sort((a, b) => (b.hasToday - a.hasToday) || (b.updated - a.updated))[0];
-  if (best) return { ...best, reasons };
-  return { ...tried[0], loadError: reasons.join('; '), reasons };
+  const reasons = tried.filter((t) => t.reason).map((t) => `${t.source.name}: ${t.reason}`);
+  const loaded = tried.filter((t) => t.json);
+  if (!loaded.length) return { ...tried[0], loadError: reasons.join('; '), reasons };
+
+  const byDay = new Map();
+  for (const t of loaded) {
+    for (const d of t.days) {
+      const time = t.dayTimes?.[d.id] ?? t.dataMs;
+      const cur = byDay.get(d.id);
+      if (!cur || (time > cur.time && daySignature(d) !== daySignature(cur.day))) byDay.set(d.id, { day: d, time, entry: t });
+    }
+  }
+  const picks = [...byDay.values()].sort((a, b) => (a.day.id < b.day.id ? -1 : 1));
+  const days = picks.map((p) => p.day);
+  // головне джерело: канал, якщо з нього взято хоч один день (тоді картинки немає), інакше джерело сьогоднішнього дня
+  const fromChannel = picks.find((p) => p.entry.source.channel)?.entry;
+  const main = fromChannel || byDay.get(todayId)?.entry || [...loaded].sort((a, b) => b.updated - a.updated)[0];
+  const others = reasons.filter((r) => !r.startsWith(`${main.source.name}:`));
+  // графік із залученням каналу, що має сьогоднішній день, вважаємо придатним (для сповіщення про перемикання)
+  const reason = fromChannel && byDay.has(todayId) ? null : main.reason;
+  return { ...main, days, hasToday: byDay.has(todayId), reason, reasons: others };
 }
 
 // Дні графіка з найкращого джерела; помилка, якщо жодне не завантажилося
-async function loadDays(nowMs) {
-  const picked = await loadBestSchedule(nowMs);
+async function loadDays(nowMs, env = null) {
+  const picked = await loadBestSchedule(nowMs, env);
   if (!picked.json) throw new Error(picked.loadError);
   return picked.days;
 }
@@ -958,7 +1110,8 @@ async function handlePinned(env, days, nowMs, log, mode = null) {
   const tomorrowDate = addDays(todayDate, 1);
   const today = days.find((d) => d.id === dateId(todayDate));
   const tomorrow = days.find((d) => d.id === dateId(tomorrowDate));
-  const sig = [dateId(todayDate), today ? daySignature(today) : '-', tomorrow ? daySignature(tomorrow) : '-', mode || ''].join('|');
+  const sig = [dateId(todayDate), today ? daySignature(today) : '-', tomorrow ? daySignature(tomorrow) : '-', mode || '',
+    activeSource.channel ? 'channel' : ''].join('|');
   const refreshMs = CONFIG.IMAGE_REFRESH_MINUTES * 60000;
   const caption = (changedMs) => pinnedCaption(today, tomorrow, todayDate, tomorrowDate, changedMs, mode);
   const DB = env.DB;
@@ -1104,7 +1257,7 @@ async function exitEmergency(env, nowMs, log, by) {
   if (!(await clearMode(env.DB, 'emergency'))) return false; // і так не діяв
   let today = null;
   try {
-    const days = await loadDays(nowMs);
+    const days = await loadDays(nowMs, env);
     today = days.find((d) => d.id === dateId(kyivDate(nowMs))) || null;
     // графік на сьогодні вже в цьому повідомленні — окремий пост "оновлено на сьогодні" не потрібен
     if (today) {
@@ -1241,7 +1394,7 @@ async function run(env, nowMs) {
   await ensureTables(env.DB);
   const log = [];
 
-  const picked = await loadBestSchedule(nowMs);
+  const picked = await loadBestSchedule(nowMs, env);
   const { json, loadError, days } = picked;
   activeSource = picked.source;
   if (json && !picked.reason) await noteSourceSwitch(env, picked, log); // перемикання лише на придатне джерело
@@ -1403,7 +1556,7 @@ async function handleWebhook(request, env) {
     if (Date.now() - post.date * 1000 > 15 * 60000) return new Response('ok'); // старі пости не доповнюємо
 
     const modes = await getModes(env.DB);
-    const days = await loadDays(Date.now());
+    const days = await loadDays(Date.now(), env);
     const line = svitlobotLine(kind, post.date * 1000, days, modes.emergency ? 'emergency' : null);
 
     // режим "не за графіком": вмикаємо, коли світло зникло поза графіком; вимикаємо, коли з'явилося
@@ -1473,7 +1626,7 @@ async function handleAdminUpdate(update, env) {
       const done = await exitEmergency(env, nowMs, log, 'command');
       await sendAdmin(env, done ? '✅ Аварійний режим вимкнено, пост у канал опубліковано.' : 'Аварійний режим і так не діяв.');
     } else if (cmd === '/today') {
-      const days = await loadDays(nowMs);
+      const days = await loadDays(nowMs, env);
       const today = days.find((d) => d.id === dateId(kyivDate(nowMs)));
       if (!today) {
         await sendAdmin(env, 'У джерелі зараз немає графіка на сьогодні — нічого не опубліковано.');
@@ -1778,6 +1931,12 @@ function applyEnv(env, origin = null) {
     const ch = v('EMERGENCY_SOURCE').replace(/^@/, '');
     CONFIG.EMERGENCY_SOURCE = /^(-|none|off)?$/i.test(ch) ? '' : ch;
   }
+  if (typeof env.SCHEDULE_CHANNEL === 'string') { // резервний канал з графіком; '-' або 'none' — вимкнути
+    const ch = v('SCHEDULE_CHANNEL').replace(/^@/, '');
+    const src = CONFIG.SOURCES.find((s) => s.channel !== undefined);
+    if (src && /^(-|none|off)?$/i.test(ch)) src.disabled = true;
+    else if (src) Object.assign(src, { name: `@${ch}`, channel: ch, regions: null, disabled: false });
+  }
   if (v('PUBLIC_URL')) CONFIG.PUBLIC_URL = v('PUBLIC_URL');
   else if (!CONFIG.PUBLIC_URL && origin) CONFIG.PUBLIC_URL = origin; // запасний варіант, лише для HTTP-запитів
   CONFIG.PUBLIC_URL = CONFIG.PUBLIC_URL.replace(/\/+$/, '');
@@ -1904,9 +2063,10 @@ export default {
     // діагностика: розібраний графік (нічого не надсилає)
     try {
       const now = Date.now();
-      const picked = await loadBestSchedule(now);
+      const picked = await loadBestSchedule(now, env);
       if (!picked.json) throw new Error(picked.loadError);
       const { days } = picked;
+      activeSource = picked.source;
       const outages = mergeOutages(days.flatMap((d) => d.halves));
       const todayDate = kyivDate(now), tomorrowDate = addDays(todayDate, 1);
       const today = days.find((d) => d.id === dateId(todayDate));
