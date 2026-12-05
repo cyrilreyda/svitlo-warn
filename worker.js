@@ -5,7 +5,7 @@
  *      редагується лише коли графік реально змінився (без сповіщень);
  *   2) попередження за 30 хв до відключення (+ коли має з'явитися світло);
  *   3) публікація графіка на завтра, щойно він з'являється, і повідомлення про зміни;
- *      зміни графіка на сьогодні — теж окремим постом;
+ *      зміни графіка на сьогодні — теж окремим постом; пости з графіком — з картинкою черги;
  *   3a) якщо відключення з'явилося в графіку запізно (вже триває) — одразу повідомлення;
  *   4) повідомлення про скасування / перенесення відключення, про яке вже попередили;
  *   5) нічні повідомлення (23:00–07:00) надходять без звуку;
@@ -564,6 +564,57 @@ async function sendToChannel(env, text, nowMs, { silent = false } = {}) {
   return data.result.message_id;
 }
 
+// Пост із графіком: картинка черги з підписом (через IMAGE_REFRESH_MINUTES картинку оновлюємо — кеш GitHub).
+// Текстом, якщо графік зараз з каналу (картинки немає), підпис довший за ліміт Telegram або картинку не прийнято.
+async function sendSchedulePost(env, text, nowMs) {
+  const visible = text.replace(/<[^>]+>/g, '').replace(/&(lt|gt|amp|quot);/g, '_');
+  if (!activeSource.base || visible.length > 1024) return sendToChannel(env, text, nowMs);
+  const data = await tg(env, 'sendPhoto', {
+    chat_id: env.CHANNEL_ID, photo: imageUrl(nowMs), caption: text, parse_mode: 'HTML',
+    disable_notification: isQuiet(nowMs),
+  });
+  if (!data.ok) {
+    if (isRateLimited(data)) throw new Error(`Telegram: ${data.description}`);
+    console.warn(`sendPhoto: ${data.description} — пост без картинки`);
+    return sendToChannel(env, text, nowMs);
+  }
+  const id = data.result.message_id;
+  try {
+    await ensureTables(env.DB);
+    // попередні пости з графіком не оновлюємо: нова картинка вже не відповідала б їхньому тексту
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM img_refresh'),
+      env.DB.prepare('INSERT INTO img_refresh (message_id, caption, refresh_at) VALUES (?, ?, ?)')
+        .bind(id, text, nowMs + CONFIG.IMAGE_REFRESH_MINUTES * 60000),
+    ]);
+  } catch (e) {
+    console.error('img_refresh:', e.message);
+  }
+  return id;
+}
+
+// Повторне оновлення картинки в пості з графіком (GitHub до 5 хв віддає закешовану стару картинку)
+async function refreshPostImages(env, nowMs, log) {
+  const { results: due = [] } = await env.DB.prepare('SELECT * FROM img_refresh WHERE refresh_at <= ?').bind(nowMs).all();
+  for (const row of due) {
+    if (!activeSource.base) { // графік зараз з каналу — картинка основного джерела може не відповідати тексту
+      await env.DB.prepare('DELETE FROM img_refresh WHERE message_id = ?').bind(row.message_id).run();
+      continue;
+    }
+    const r = await tg(env, 'editMessageMedia', {
+      chat_id: env.CHANNEL_ID, message_id: row.message_id,
+      media: { type: 'photo', media: imageUrl(nowMs), caption: row.caption, parse_mode: 'HTML' },
+    });
+    if (isRateLimited(r)) {
+      await env.DB.prepare('UPDATE img_refresh SET refresh_at = ? WHERE message_id = ?').bind(nowMs + 60000, row.message_id).run();
+      continue;
+    }
+    if (!r.ok && !notModified(r) && !isGone(r)) console.warn(`editMessageMedia #${row.message_id}: ${r.description}`);
+    await env.DB.prepare('DELETE FROM img_refresh WHERE message_id = ?').bind(row.message_id).run();
+    log.push(`post image refreshed #${row.message_id}`);
+  }
+}
+
 // Службове повідомлення адміну в особисті (помилки не ламають основну роботу)
 async function sendAdmin(env, text, extra = {}) {
   if (!env.ADMIN_CHAT_ID) { console.warn('ADMIN_CHAT_ID not set:', text); return; }
@@ -639,6 +690,7 @@ async function ensureTables(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS monitor (id INTEGER PRIMARY KEY, problem TEXT NOT NULL, since_ms INTEGER NOT NULL, alerted INTEGER NOT NULL DEFAULT 0)'),
     db.prepare('CREATE TABLE IF NOT EXISTS day_posts (day TEXT PRIMARY KEY, sig TEXT NOT NULL, posted_at INTEGER NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS cal_events (start_ms INTEGER PRIMARY KEY, end_ms INTEGER NOT NULL, maybe INTEGER NOT NULL DEFAULT 0, day TEXT NOT NULL, updated_ms INTEGER NOT NULL)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS img_refresh (message_id INTEGER PRIMARY KEY, caption TEXT NOT NULL, refresh_at INTEGER NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS pin_state (id INTEGER PRIMARY KEY, message_id INTEGER, sig TEXT NOT NULL, changed_ms INTEGER NOT NULL, refresh_at INTEGER, claimed_ms INTEGER NOT NULL)'),
   ]);
   // міграція зі старої версії: додаємо колонку cancelled (якщо вже є — помилку ігноруємо)
@@ -842,6 +894,7 @@ async function loadBestSchedule(nowMs, env = null) {
 async function loadDays(nowMs, env = null) {
   const picked = await loadBestSchedule(nowMs, env);
   if (!picked.json) throw new Error(picked.loadError);
+  activeSource = picked.source; // для картинки в постах поза основним циклом (/today, вимкнення аварійного режиму)
   return picked.days;
 }
 
@@ -1075,7 +1128,7 @@ async function handleDayPosts(env, days, nowMs, log, mode = null) {
       // сьогоднішній графік без попереднього запису лише запам'ятовуємо (напр. одразу після деплою)
       if (r.meta.changes !== 1 || !willPost) continue;
       try {
-        await sendToChannel(env, tomorrowText(day, false, mode), nowMs);
+        await sendSchedulePost(env, tomorrowText(day, false, mode), nowMs);
         await DB.prepare('UPDATE day_posts SET sig = ? WHERE day = ?').bind(sig, day.id).run();
         log.push(`tomorrow posted ${day.id}`);
       } catch (e) {
@@ -1093,7 +1146,7 @@ async function handleDayPosts(env, days, nowMs, log, mode = null) {
       // змінилися лише деталі, що не впливають на відключення (напр. "можливо" при TREAT_MAYBE_AS_OFF=false)
       if (sameOutages(oldOutages, mergeOutages(day.halves))) { await confirm(); log.push(`${day.id}: signature changed, outages same`); continue; }
       try {
-        await sendToChannel(env, isTomorrow ? tomorrowText(day, true, mode) : todayChangedText(day, oldOutages, nowMs), nowMs);
+        await sendSchedulePost(env, isTomorrow ? tomorrowText(day, true, mode) : todayChangedText(day, oldOutages, nowMs), nowMs);
         await confirm();
         log.push(`${isTomorrow ? 'tomorrow' : 'today'} updated ${day.id}`);
       } catch (e) {
@@ -1267,7 +1320,7 @@ async function exitEmergency(env, nowMs, log, by) {
   } catch (e) {
     console.error('exitEmergency schedule:', e.message);
   }
-  await sendToChannel(env, emergencyOffText(today, nowMs), nowMs);
+  await (today ? sendSchedulePost : sendToChannel)(env, emergencyOffText(today, nowMs), nowMs);
   log.push(`emergency OFF (${by})`);
   return true;
 }
@@ -1430,6 +1483,7 @@ async function run(env, nowMs) {
   await step('warnings', () => handleWarnings(env, days, outages, nowMs, log, quiet));
   await step('day posts', () => handleDayPosts(env, days, nowMs, log, mode));
   if (CONFIG.PINNED_POST) await step('pinned', () => handlePinned(env, days, nowMs, log, mode));
+  await step('post images', () => refreshPostImages(env, nowMs, log));
   await step('calendar', () => syncCalendar(env, days, nowMs, log));
   await step('daily stats', () => handleDailyStats(env, nowMs, log));
 
@@ -1631,7 +1685,7 @@ async function handleAdminUpdate(update, env) {
       if (!today) {
         await sendAdmin(env, 'У джерелі зараз немає графіка на сьогодні — нічого не опубліковано.');
       } else {
-        await sendToChannel(env, todayNowText(today, nowMs), nowMs);
+        await sendSchedulePost(env, todayNowText(today, nowMs), nowMs);
         // цю версію графіка вважаємо опублікованою — щоб не було повторного поста про зміну
         await ensureTables(env.DB);
         await env.DB.prepare('INSERT OR REPLACE INTO day_posts (day, sig, posted_at) VALUES (?, ?, ?)')
