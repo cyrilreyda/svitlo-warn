@@ -4,6 +4,8 @@
  *   1) закріплений пост: картинка графіка + текст на сьогодні/завтра + посилання в календар;
  *      редагується лише коли графік реально змінився (без сповіщень);
  *   2) попередження за 30 хв до відключення (+ коли має з'явитися світло);
+ *   2a) за 30 хв до кінця відключення — "світло має повернутись за 30 хв" (не тоді, коли графіки не діють,
+ *       і не для відключення, що за графіком триває до 24:00 — його часто продовжують на наступну добу);
  *   3) публікація графіка на завтра, щойно він з'являється, і повідомлення про зміни;
  *      зміни графіка на сьогодні — теж окремим постом; пости з графіком — з картинкою черги;
  *   3a) якщо відключення з'явилося в графіку запізно (вже триває) — одразу повідомлення;
@@ -64,6 +66,7 @@ const CONFIG = {
   QUEUE: 'GPV18.1',            // черга у форматі джерела; виводиться з QUEUE_LABEL
   QUEUE_LABEL: '18.1',         // черга; задається змінною QUEUE
   WARN_MINUTES: 30,            // за скільки хвилин попереджати в каналі
+  RETURN_WARN_MINUTES: 30,     // за скільки хвилин до кінця відключення писати, що світло скоро повернеться (0 — не писати)
   CALENDAR_ALARM_MINUTES: 30,  // нагадування в календарі (.ics і підписка)
   CALENDAR_HISTORY_DAYS: 14,   // скільки днів минулих відключень лишати в календарі-підписці
   TREAT_MAYBE_AS_OFF: false,   // чи вважати "можливо відключення" відключенням
@@ -387,6 +390,11 @@ function lateText(o) {
   ].join('\n');
 }
 
+function returnSoonText(o, nowMs) {
+  const mins = Math.max(1, Math.round((o.end - nowMs) / 60000));
+  return `За поточним графіком світло має повернутись за ${mins} хв.`;
+}
+
 function updateText(o) {
   return [
     `🔄 <b>Графік змінився.</b>`,
@@ -690,6 +698,7 @@ async function ensureTables(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS monitor (id INTEGER PRIMARY KEY, problem TEXT NOT NULL, since_ms INTEGER NOT NULL, alerted INTEGER NOT NULL DEFAULT 0)'),
     db.prepare('CREATE TABLE IF NOT EXISTS day_posts (day TEXT PRIMARY KEY, sig TEXT NOT NULL, posted_at INTEGER NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS cal_events (start_ms INTEGER PRIMARY KEY, end_ms INTEGER NOT NULL, maybe INTEGER NOT NULL DEFAULT 0, day TEXT NOT NULL, updated_ms INTEGER NOT NULL)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS return_notices (end_ms INTEGER PRIMARY KEY, sent_at INTEGER NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS img_refresh (message_id INTEGER PRIMARY KEY, caption TEXT NOT NULL, refresh_at INTEGER NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS pin_state (id INTEGER PRIMARY KEY, message_id INTEGER, sig TEXT NOT NULL, changed_ms INTEGER NOT NULL, refresh_at INTEGER, claimed_ms INTEGER NOT NULL)'),
   ]);
@@ -1026,6 +1035,33 @@ async function handleWarnings(env, days, outages, nowMs, log, quiet = false) {
     }
   }
   return sent;
+}
+
+// "Світло має повернутись за 30 хв": одне повідомлення на кожен час закінчення відключення.
+// Не надсилаємо, коли графіки не діють (аварійний режим або світло зникло не за графіком — quiet),
+// коли відключення за графіком закінчується о 24:00 (його часто продовжують на наступну добу),
+// для коротких відключень (не довших за саме вікно) і якщо Світлобот уже повідомив, що світло з'явилося.
+async function handleReturnNotices(env, outages, nowMs, log, quiet = false) {
+  const leadMs = CONFIG.RETURN_WARN_MINUTES * 60000;
+  if (!leadMs) return;
+  const DB = env.DB;
+  for (const o of outages) {
+    if (nowMs < o.start || nowMs < o.end - leadMs || nowMs >= o.end - 10 * 60000) continue;
+    if (o.end - o.start <= leadMs) continue;
+    if (fmtTime(o.end) === '00:00') continue;
+    if (quiet) { log.push(`(quiet) return notice ${fmtTime(o.end)} skipped`); continue; }
+    const svb = await DB.prepare('SELECT kind FROM svb_events WHERE event_ms >= ? ORDER BY event_ms DESC LIMIT 1').bind(o.start).first();
+    if (svb?.kind === 'on') continue;
+    const claim = await DB.prepare('INSERT OR IGNORE INTO return_notices (end_ms, sent_at) VALUES (?, ?)').bind(o.end, nowMs).run();
+    if (claim.meta.changes !== 1) continue;
+    try {
+      await sendToChannel(env, returnSoonText(o, nowMs), nowMs);
+      log.push(`return notice ${fmtTime(o.end)}`);
+    } catch (e) {
+      await DB.prepare('DELETE FROM return_notices WHERE end_ms = ?').bind(o.end).run();
+      throw e;
+    }
+  }
 }
 
 // ---------- контроль джерела ----------
@@ -1481,6 +1517,7 @@ async function run(env, nowMs) {
     try { await fn(); } catch (e) { console.error(`[${name}]`, e.stack || e); }
   };
   await step('warnings', () => handleWarnings(env, days, outages, nowMs, log, quiet));
+  await step('return notices', () => handleReturnNotices(env, outages, nowMs, log, quiet));
   await step('day posts', () => handleDayPosts(env, days, nowMs, log, mode));
   if (CONFIG.PINNED_POST) await step('pinned', () => handlePinned(env, days, nowMs, log, mode));
   await step('post images', () => refreshPostImages(env, nowMs, log));
@@ -1492,6 +1529,7 @@ async function run(env, nowMs) {
     env.DB.prepare('DELETE FROM warnings WHERE end_ms < ?').bind(cutoff),
     env.DB.prepare('DELETE FROM day_posts WHERE posted_at < ?').bind(cutoff),
     env.DB.prepare('DELETE FROM svb_events WHERE event_ms < ?').bind(nowMs - 30 * 86400000),
+    env.DB.prepare('DELETE FROM return_notices WHERE end_ms < ?').bind(cutoff),
   ]);
   return { outages, log };
 }
