@@ -4,8 +4,9 @@
  *   1) закріплений пост: картинка графіка + текст на сьогодні/завтра + посилання в календар;
  *      редагується лише коли графік реально змінився (без сповіщень);
  *   2) попередження за 30 хв до відключення (+ коли має з'явитися світло);
- *   2a) за 30 хв до кінця відключення — "світло має повернутись за 30 хв" (не тоді, коли графіки не діють,
- *       і не для відключення, що за графіком триває до 24:00 — його часто продовжують на наступну добу);
+ *   2a) за 30 хв до кінця відключення — "світло має повернутись за 30 хв", лише якщо Світлобот підтвердив,
+ *       що світло зникло (не тоді, коли графіки не діють, і не для відключення, що за графіком триває
+ *       до 24:00 — його часто продовжують на наступну добу);
  *   3) публікація графіка на завтра, щойно він з'являється, і повідомлення про зміни;
  *      зміни графіка на сьогодні — теж окремим постом; пости з графіком — з картинкою черги;
  *   3a) якщо відключення з'явилося в графіку запізно (вже триває) — одразу повідомлення;
@@ -1040,7 +1041,9 @@ async function handleWarnings(env, days, outages, nowMs, log, quiet = false) {
 // "Світло має повернутись за 30 хв": одне повідомлення на кожен час закінчення відключення.
 // Не надсилаємо, коли графіки не діють (аварійний режим або світло зникло не за графіком — quiet),
 // коли відключення за графіком закінчується о 24:00 (його часто продовжують на наступну добу),
-// для коротких відключень (не довших за саме вікно) і якщо Світлобот уже повідомив, що світло з'явилося.
+// для коротких відключень (не довших за саме вікно) і якщо світло фактично не вимикали:
+// потрібне підтвердження Світлобота — його останнє повідомлення "світло зникло" не раніше ніж за годину
+// до початку відключення (для продовження з минулої доби, що починається о 00:00, — за 12 год).
 async function handleReturnNotices(env, outages, nowMs, log, quiet = false) {
   const leadMs = CONFIG.RETURN_WARN_MINUTES * 60000;
   if (!leadMs) return;
@@ -1050,8 +1053,10 @@ async function handleReturnNotices(env, outages, nowMs, log, quiet = false) {
     if (o.end - o.start <= leadMs) continue;
     if (fmtTime(o.end) === '00:00') continue;
     if (quiet) { log.push(`(quiet) return notice ${fmtTime(o.end)} skipped`); continue; }
-    const svb = await DB.prepare('SELECT kind FROM svb_events WHERE event_ms >= ? ORDER BY event_ms DESC LIMIT 1').bind(o.start).first();
-    if (svb?.kind === 'on') continue;
+    const since = o.start - (fmtTime(o.start) === '00:00' ? 12 : 1) * 3600000;
+    const svb = await DB.prepare('SELECT kind FROM svb_events WHERE event_ms >= ? AND event_ms <= ? ORDER BY event_ms DESC LIMIT 1')
+      .bind(since, nowMs).first();
+    if (svb?.kind !== 'off') continue; // світло не вимикали (або вже дали)
     const claim = await DB.prepare('INSERT OR IGNORE INTO return_notices (end_ms, sent_at) VALUES (?, ?)').bind(o.end, nowMs).run();
     if (claim.meta.changes !== 1) continue;
     try {
