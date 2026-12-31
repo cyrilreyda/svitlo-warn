@@ -48,6 +48,8 @@ const HEAVY_WATTS = 700;      // від якого навантаження по
 const HEAVY_REPEAT_MIN = 30;  // не повторювати це попередження частіше, хвилин
 const CHARGE_AFTER_RUNS = 5;  // через скільки хвилин після появи світла прогнозувати зарядку
 const EFFICIENCY = 0.85;      // частка ємності, яка доходить до розеток
+const WINDOW_MIN = 45;        // за скільки останніх хвилин оцінювати фактичний розряд
+const LOG_DAYS = 90;          // скільки днів зберігати щохвилинні показники
 const SUMMARY_HOUR = 9;       // о котрій годині 1 числа надсилати підсумки місяця
 const MINUTE = 60000;
 const PING_AT_MS = 25000; // секунда хвилини для сигналу Світлоботу, щоб інтервал був рівним
@@ -88,6 +90,10 @@ async function tick(env, startedAt) {
     // EcoFlow може віддавати старий знімок замість свіжих даних.
     r.frozen = r.online && r.messages === 0 && r.fingerprint === s.fingerprint;
     lightSeen = r.online && r.grid && !r.frozen;
+    if (r.online && !r.frozen) {
+      await attemptQuietly("журнал", () => writeLog(env, r, Date.now()));
+      await attemptQuietly("власний прогноз", () => ownForecast(env, s, r, Date.now()));
+    }
     await step(env, s, r);
     remember(s, r);
     if (r.online && !r.frozen && s.grid === r.grid) await notices(env, s, r);
@@ -217,8 +223,54 @@ async function heavyLoad(env, s, r, now) {
   s.heavyAt = now;
 }
 
+// ---------- Журнал і власний прогноз ----------
+
+async function writeLog(env, r, now) {
+  await env.DB.batch([
+    env.DB.prepare(`INSERT OR REPLACE INTO readings
+      (at, grid, soc, soc_main, soc_extra, load, extra_out, vol_main, vol_extra, temp_main, temp_extra, station_min)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(...[now, Number(r.grid), r.exact.soc, r.exact.main, r.exact.extra, r.outWatts, r.extraOut,
+        r.exact.volMain, r.exact.volExtra, r.mainTemp, r.extraTemp, r.remain].map((x) => x ?? null)),
+    env.DB.prepare("DELETE FROM readings WHERE at < ?").bind(now - LOG_DAYS * 24 * 60 * MINUTE),
+  ]);
+}
+
+// Скільки Вт·год станція насправді віддає на 1% заряду. Прогноз самої станції виявився завищеним,
+// бо не враховує втрат і швидкого падіння заряду наприкінці.
+async function ownForecast(env, s, r, now) {
+  if (r.grid) return;
+  const { results } = await env.DB.prepare("SELECT at, grid, soc, load FROM readings WHERE at > ? ORDER BY at")
+    .bind(now - WINDOW_MIN * MINUTE).all();
+
+  // Беремо лише безперервний відрізок поточного відключення.
+  let from = results.length - 1;
+  while (from > 0 && !results[from - 1].grid && results[from].at - results[from - 1].at <= 5 * MINUTE) from -= 1;
+  const rows = results.slice(from);
+  let wh = 0;
+  for (let i = 1; i < rows.length; i += 1) {
+    wh += (rows[i].load + rows[i - 1].load) / 2 * (rows[i].at - rows[i - 1].at) / (60 * MINUTE);
+  }
+  const minutes = (rows.at(-1).at - rows[0].at) / MINUTE;
+  const used = rows[0].soc - rows.at(-1).soc;
+
+  let perPercent = s.whPerPercent;
+  if (minutes >= 10 && used >= 3 && wh > 0) {
+    perPercent = Math.min(wh / used, r.capacityWh ? r.capacityWh / 100 : Infinity);
+    // Повільне усереднення лишається на початок наступного відключення, коли своїх даних ще немає.
+    s.whPerPercent = s.whPerPercent ? s.whPerPercent * 0.98 + perPercent * 0.02 : perPercent;
+  }
+  if (!perPercent) return;
+
+  r.whPerPercent = perPercent;
+  const recent = rows.slice(-5);
+  const load = recent.reduce((sum, x) => sum + x.load, 0) / recent.length;
+  if (load >= 20) r.own = Math.max(1, Math.round((r.exact.soc - r.minSoc) * perPercent / load * 60));
+}
+
 // Прогноз самої станції реагує на стрибок навантаження із запізненням, тому рахуємо від ємності.
 function minutesAtLoad(r) {
+  if (r.whPerPercent) return Math.round(Math.max(0, r.exact.soc - r.minSoc) * r.whPerPercent / r.outWatts * 60);
   if (!r.capacityWh) return r.remain;
   const wh = r.capacityWh * Math.max(0, r.soc - r.minSoc) / 100 * EFFICIENCY;
   return Math.round(wh / r.outWatts * 60);
@@ -520,7 +572,8 @@ function charge(v) {
   const slave = ["bms_slave", "bms_slave_bmsSlaveStatus_1"].find((p) => v[`${p}.soc`] !== undefined);
   let total = v["bms_emsStatus.f32LcdShowSoc"] ?? v["bms_emsStatus.lcdShowSoc"];
   const own = { capacityWh: wattHours(v, "bms_bmsStatus"), health: { main: health(v, "bms_bmsStatus") } };
-  if (!slave) return { ...own, soc: Math.round(total ?? main) };
+  const exact = { main, volMain: v["bms_bmsStatus.vol"] };
+  if (!slave) return { ...own, exact: { ...exact, soc: total ?? main }, soc: Math.round(total ?? main) };
 
   const extra = v[`${slave}.f32ShowSoc`] ?? v[`${slave}.soc`];
   if (total === undefined) {
@@ -531,6 +584,7 @@ function charge(v) {
   return {
     capacityWh: own.capacityWh && wattHours(v, slave) ? own.capacityWh + wattHours(v, slave) : 0,
     health: { ...own.health, extra: health(v, slave) },
+    exact: { ...exact, soc: total, extra, volExtra: v[`${slave}.vol`] },
     soc: Math.round(total), socMain: Math.round(main), socExtra: Math.round(extra),
     extraOut: v[`${slave}.outputWatts`], extraIn: v[`${slave}.inputWatts`], extraTemp: v[`${slave}.temp`],
   };
@@ -696,6 +750,8 @@ async function loadState(env) {
   await env.DB.batch([
     env.DB.prepare("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, json TEXT NOT NULL)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS outages (off_at TEXT NOT NULL, on_at TEXT NOT NULL)"),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS readings (at INTEGER PRIMARY KEY, grid INTEGER, soc REAL, soc_main REAL,
+      soc_extra REAL, load REAL, extra_out REAL, vol_main REAL, vol_extra REAL, temp_main REAL, temp_extra REAL, station_min REAL)`),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS battery_log (month TEXT PRIMARY KEY, json TEXT NOT NULL)"),
   ]);
   const row = await env.DB.prepare("SELECT json FROM state WHERE id = 1").first();
@@ -709,7 +765,18 @@ async function saveState(env, s) {
 
 // ---------- Сторінка перевірки ----------
 
+// Журнал у форматі CSV; рядки складає сама база, щоб не витрачати процесорний час воркера.
+async function logCsv(env, days) {
+  await loadState(env); // створює таблиці
+  const cols = ["grid", "soc", "soc_main", "soc_extra", "load", "extra_out", "vol_main", "vol_extra", "temp_main", "temp_extra", "station_min"];
+  const row = await env.DB.prepare(`SELECT group_concat(line, char(10)) AS csv FROM (SELECT
+    strftime('%Y-%m-%dT%H:%M:%SZ', at / 1000, 'unixepoch') || ',' || ${cols.map((c) => `ifnull(${c}, '')`).join(" || ',' || ")} AS line
+    FROM readings WHERE at > ? ORDER BY at)`).bind(Date.now() - days * 24 * 60 * MINUTE).first();
+  return `time_utc,${cols.join(",")}\n${row?.csv ?? ""}`;
+}
+
 async function check(env, q) {
+  if (q.has("log")) return logCsv(env, Math.min(Number(q.get("log")) || 7, 14));
   const out = [];
   const attempt = async (title, fn) => {
     try {
@@ -776,7 +843,10 @@ function lines(...parts) {
 
 function battery(r) {
   const parts = r.socExtra === undefined ? "" : ` (станція ${r.socMain}%, додаткова ${r.socExtra}%)`;
-  const time = !r.grid && r.remain ? `, вистачить приблизно на ${duration(r.remain * MINUTE)}` : "";
+  const left = r.own ?? r.remain;
+  const station = r.own && r.remain && Math.abs(r.remain - r.own) > r.remain * 0.2
+    ? ` (станція обіцяє ${duration(r.remain * MINUTE)})` : "";
+  const time = !r.grid && left ? `, вистачить приблизно на ${duration(left * MINUTE)}${station}` : "";
   return `Заряд ${r.soc}%${parts}, навантаження ${r.outWatts} Вт${time}`;
 }
 
