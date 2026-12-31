@@ -47,6 +47,7 @@
  *                   спершу натисніть Start у чаті з ботом
  * Прив'язка (Bindings):
  *   DB          — база D1 (таблиці створюються автоматично)
+ *   ECOFLOW     — (необов'язково) Service binding на воркер svitlo-ecoflow.js, для команди /ecoflow
  * Cron Trigger:  * * * * *   (щохвилини)
  * Права бота в каналі: публікація, редагування (потрібне для закріплення) повідомлень.
  */
@@ -1695,6 +1696,7 @@ const ADMIN_HELP = [
   '/avariyni — увімкнути аварійний режим (пост у канал)',
   '/grafiky — вимкнути аварійний режим (пост у канал)',
   '/status — поточний стан',
+  '/ecoflow — стан зарядної станції',
 ].join('\n');
 
 const isAdmin = (chatOrUser, env) => env.ADMIN_CHAT_ID && String(chatOrUser?.id) === String(env.ADMIN_CHAT_ID);
@@ -1759,6 +1761,14 @@ async function handleAdminUpdate(update, env) {
         } else {
           await sendAdmin(env, dailyStatsText(st, isToday) + syncNote);
         }
+      }
+    } else if (cmd === '/ecoflow') {
+      try {
+        const res = await env.ECOFLOW.fetch('https://ecoflow.internal/report');
+        await sendAdmin(env, await res.text());
+      } catch (e) {
+        await sendAdmin(env, 'Не вдалося отримати дані EcoFlow. Перевірте Service binding ECOFLOW.');
+        console.error('EcoFlow:', e.message);
       }
     } else if (cmd === '/status') {
       await sendAdmin(env, await statusText(env));
