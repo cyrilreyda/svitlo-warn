@@ -474,7 +474,7 @@ async function readStation(env) {
     minSoc: v["bms_emsStatus.minDsgSoc"] ?? 0,
     maxSoc: v["bms_emsStatus.maxChargeSoc"] ?? 100,
     acIn: v["inv.inputWatts"],
-    outWatts: v["pd.wattsOutSum"],
+    outWatts: load(v),
     messages: live.messages,
     mqttError,
     fingerprint: ["inv.acInVol", "inv.invOutVol", "inv.outTemp", "pd.wattsOutSum", "pd.wattsInSum",
@@ -499,6 +499,12 @@ function health(v, prefix) {
 
 // fullCap у мА·год, номінальна напруга батарей 51,2 В.
 const wattHours = (v, prefix) => (v[`${prefix}.fullCap`] ?? 0) / 1000 * 51.2;
+
+// Поки світло є, pd.wattsOutSum містить і зарядку додаткової батареї: це не навантаження квартири.
+function load(v) {
+  const toExtra = v["bms_slave.inputWatts"] ?? v["bms_slave_bmsSlaveStatus_1.inputWatts"] ?? 0;
+  return Math.max(0, v["pd.wattsOutSum"] - toExtra);
+}
 
 // pd.soc і bms_bmsStatus.soc описують лише батарею самої станції.
 // Загальний заряд, як на екрані й у застосунку, лежить у bms_emsStatus.
