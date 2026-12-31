@@ -9,6 +9,7 @@
 //   Text    ADMIN_CHAT_ID                            той самий особистий id, що й у svitlo-warn
 //   Secret  CHECK_KEY                                довгий випадковий ключ для сторінки перевірки
 //   Secret  SVITLOBOT_KEY                            ключ каналу Світлобота; без нього сигнал не надсилається
+//   Text    AUTO_CHARGE                              максимум потужності зарядки, Вт (200-1500); без неї зарядкою не керуємо
 //   Text    ECOFLOW_SN                               серійний номер, лише якщо станцій кілька
 // Прив'язки D1 (Bindings):
 //   DB            окрема база цього воркера
@@ -34,6 +35,9 @@ const TEXT = {
   charge: (r, now, plan) => lines(
     `🔋 EcoFlow: зараз ${r.soc}%, до ${r.maxSoc}% зарядиться приблизно за ${duration(r.toFull * MINUTE)} (о ${clock(now + r.toFull * MINUTE)})`, plan),
   notCharging: (r) => `⚠️ EcoFlow: світло є, але станція, схоже, не заряджається. На вході ${r.acIn} Вт, навантаження ${r.outWatts} Вт, заряд ${r.soc}%.`,
+  autoSet: (r, plan) => `🔧 EcoFlow: потужність зарядки ${plan.watts} Вт (було ${r.chargeWatts}). ${plan.reason}. Заряд ${r.soc}%.`,
+  autoManual: (r) => `🔧 EcoFlow: потужність зарядки змінено вручну, ${r.chargeWatts} Вт. До наступного відключення її не чіпаю.`,
+  autoFailed: (r, watts) => `⚠️ EcoFlow: станція не прийняла потужність зарядки ${watts} Вт, лишилося ${r.chargeWatts} Вт. Перевірте в застосунку.`,
   pingFailed: (e) => `⚪️ EcoFlow: Світлобот не приймає сигнал. ${e}`,
   pingRestored: "⚪️ EcoFlow: Світлобот знову приймає сигнал.",
 };
@@ -47,6 +51,11 @@ const LOW_LEVELS = [20, 10];  // на яких відсотках заряду �
 const HEAVY_WATTS = 700;      // від якого навантаження попереджати, коли світла немає
 const HEAVY_REPEAT_MIN = 30;  // не повторювати це попередження частіше, хвилин
 const CHARGE_AFTER_RUNS = 5;  // через скільки хвилин після появи світла прогнозувати зарядку
+const CHARGE_DEFAULT_W = 1300; // якщо в AUTO_CHARGE не число
+const CHARGE_LIMITS_W = [200, 1500]; // межі потужності зарядки Delta 2
+const CHARGE_FAST_BELOW = 50; // нижче цього заряду, %, завжди заряджати на максимумі
+const CHARGE_RESERVE_MIN = 60; // за скільки хвилин до відключення станція має бути повною
+const CHARGE_LOWER_MIN = 30;  // не зменшувати потужність частіше, хвилин
 const EFFICIENCY = 0.85;      // частка ємності, яка доходить до розеток
 const WINDOW_MIN = 45;        // за скільки останніх хвилин оцінювати фактичний розряд
 const LOG_DAYS = 90;          // скільки днів зберігати щохвилинні показники
@@ -191,7 +200,7 @@ async function attemptQuietly(name, fn) {
 // Останні показники для команди /ecoflow і підсумків місяця.
 function remember(s, r) {
   if (!r.online || r.frozen) return;
-  const { fingerprint, messages, mqttError, frozen, ...values } = r;
+  const { fingerprint, messages, mqttError, frozen, sn, ...values } = r;
   s.last = { at: Date.now(), ...values };
 }
 
@@ -201,6 +210,7 @@ async function notices(env, s, r) {
   await attemptQuietly("низький заряд", () => lowBattery(env, s, r, now));
   await attemptQuietly("навантаження", () => heavyLoad(env, s, r, now));
   await attemptQuietly("прогноз зарядки", () => chargeForecast(env, s, r, now));
+  await attemptQuietly("керування зарядкою", () => autoCharge(env, s, r, now));
 }
 
 async function lowBattery(env, s, r, now) {
@@ -244,6 +254,9 @@ const LOG_COLUMNS = {
   ac_in_wh: (r) => r.counters.acIn,
   cap_main: (r) => r.exact.capMain,
   cap_extra: (r) => r.exact.capExtra,
+  ac_in: (r) => r.acIn,
+  extra_in: (r) => r.extraIn,
+  charge_set: (r) => r.chargeWatts,
 };
 
 async function writeLog(env, r, now) {
@@ -332,6 +345,79 @@ function chargePlan(r, now, plan) {
   const soc = Math.round(r.soc + (r.maxSoc - r.soc) * minutes / r.toFull);
   return `${nextLine(plan)}: ${minutes >= r.toFull
     ? "встигне зарядитися повністю" : `встигне приблизно до ${soc}%`}`;
+}
+
+// ---------- Керування потужністю зарядки ----------
+
+function chargeMax(env) {
+  const [low, high] = CHARGE_LIMITS_W;
+  const value = Number(env.AUTO_CHARGE);
+  return Math.min(high, Math.max(low, value >= low ? value : CHARGE_DEFAULT_W));
+}
+
+// Повільно заряджаємо, лише коли є графік і часу точно вистачає. У будь-якому сумніві максимум.
+function chargeTarget(r, max, plan, now) {
+  const fast = (reason) => ({ watts: max, reason });
+  if (!r.grid) return fast("Світла немає, готуюся до швидкої зарядки");
+  if (r.soc < CHARGE_FAST_BELOW) return fast(`Заряд нижче ${CHARGE_FAST_BELOW}%`);
+  if (plan?.emergency) return fast("Діє аварійний режим");
+  if (plan?.current) return fast("За графіком світла зараз не мало б бути");
+  if (!plan?.next) return fast("Графіка немає");
+
+  const { start } = plan.next;
+  const hours = (start - now) / (60 * MINUTE) - CHARGE_RESERVE_MIN / 60;
+  const wh = (r.maxSoc - r.soc) / 100 * (r.capacityWh || 2048) / EFFICIENCY;
+  if (hours <= 0 || wh / hours >= max) return fast(`Відключення о ${clock(start)}`);
+  return {
+    watts: Math.max(CHARGE_LIMITS_W[0], Math.min(max, Math.ceil(wh / hours / 100) * 100)),
+    reason: `До відключення о ${clock(start)} встигне зарядитися`,
+  };
+}
+
+// s.auto: { watts, at, confirmed, tries, paused, sawGrid }. Станція підтверджує команду новим mppt.cfgChgWatts.
+async function autoCharge(env, s, r, now) {
+  if (!env.AUTO_CHARGE) {
+    s.auto = null;
+    return;
+  }
+  if (!(r.chargeWatts > 0)) return;
+  const auto = (s.auto ??= {});
+  if (auto.paused) {
+    if (r.grid) auto.sawGrid = true;
+    if (r.grid || !auto.sawGrid) return;
+    s.auto = {}; // нове відключення знімає паузу
+  }
+
+  const matches = Math.abs(r.chargeWatts - s.auto.watts) <= 50;
+  if (matches) {
+    s.auto.confirmed = true;
+    s.auto.tries = 0;
+  } else if (s.auto.confirmed) {
+    // Наше значення вже діяло, а тепер інше: його змінили в застосунку.
+    await telegram(env, TEXT.autoManual(r));
+    s.auto.paused = true;
+    return;
+  } else if (s.auto.tries >= 3) {
+    await telegram(env, TEXT.autoFailed(r, s.auto.watts));
+    s.auto.paused = true;
+    return;
+  }
+
+  // Повна станція не потребує змін; після появи світла спершу надсилаємо прогноз зарядки.
+  if (r.grid && (r.soc >= r.maxSoc - 1 || s.chargeRuns != null)) return;
+
+  const target = chargeTarget(r, chargeMax(env), await schedule(env, now), now);
+  const change = target.watts - r.chargeWatts;
+  if (Math.abs(change) < 100) return;
+  if (change < 0 && s.auto.at && now - s.auto.at < CHARGE_LOWER_MIN * MINUTE && matches) return;
+
+  const tries = s.auto.tries ?? 0;
+  s.auto = { watts: target.watts, at: now, confirmed: false, tries: tries + 1 };
+  await ecoflowSet(env, {
+    id: now % 1000000000, version: "1.0", sn: r.sn, moduleType: 5, operateType: "acChgCfg",
+    params: { chgWatts: target.watts, chgPauseFlag: 255 }, // 255: паузу зарядки не змінювати
+  });
+  if (tries === 0) await telegram(env, TEXT.autoSet(r, target));
 }
 
 // ---------- Графік зі svitlo-warn ----------
@@ -566,6 +652,8 @@ async function readStation(env) {
     minSoc: v["bms_emsStatus.minDsgSoc"] ?? 0,
     maxSoc: v["bms_emsStatus.maxChargeSoc"] ?? 100,
     acIn: v["inv.inputWatts"],
+    chargeWatts: v["mppt.cfgChgWatts"],
+    sn: device.sn,
     mainTemp: v["bms_bmsStatus.temp"],
     counters: { acOut: v["pd.dsgPowerAC"], dcOut: v["pd.dsgPowerDC"], acIn: v["pd.chgPowerAC"] },
     outWatts: load(v),
@@ -626,15 +714,35 @@ function charge(v) {
 }
 
 async function ecoflow(env, path, params = {}) {
+  const query = signedText(params);
+  return ecoflowCall(env, "GET", `${path}${query ? "?" + query : ""}`, query);
+}
+
+async function ecoflowSet(env, command) {
+  return ecoflowCall(env, "PUT", "/device/quota", signedText(command), JSON.stringify(command));
+}
+
+// Для підпису вкладені поля записуються через крапку, усі ключі сортуються.
+function signedText(object) {
+  const flat = {};
+  for (const [k, v] of Object.entries(object)) {
+    if (v && typeof v === "object") for (const [k2, v2] of Object.entries(v)) flat[`${k}.${k2}`] = v2;
+    else flat[k] = v;
+  }
+  return Object.keys(flat).sort().map((k) => `${k}=${flat[k]}`).join("&");
+}
+
+async function ecoflowCall(env, method, path, signed, json) {
   const accessKey = env.ECOFLOW_ACCESS_KEY.trim();
-  const query = Object.keys(params).sort().map((k) => `${k}=${params[k]}`).join("&");
   const nonce = String(100000 + crypto.getRandomValues(new Uint32Array(1))[0] % 900000);
   const timestamp = String(Date.now());
-  const text = `${query ? query + "&" : ""}accessKey=${accessKey}&nonce=${nonce}&timestamp=${timestamp}`;
+  const text = `${signed ? signed + "&" : ""}accessKey=${accessKey}&nonce=${nonce}&timestamp=${timestamp}`;
   const sign = await hmacHex(env.ECOFLOW_SECRET_KEY.trim(), text);
 
-  const res = await fetch(`${ECOFLOW}/iot-open/sign${path}${query ? "?" + query : ""}`, {
-    headers: { accessKey, nonce, timestamp, sign },
+  const res = await fetch(`${ECOFLOW}/iot-open/sign${path}`, {
+    method,
+    headers: { accessKey, nonce, timestamp, sign, ...(json && { "content-type": "application/json;charset=UTF-8" }) },
+    body: json,
     signal: AbortSignal.timeout(15000),
   });
   if (!res.ok) throw new Error(`EcoFlow HTTP ${res.status}`);
@@ -827,8 +935,9 @@ async function check(env, q) {
     return s.grid === undefined ? "працює, перевірок за розкладом ще не було"
       : `працює, збережено: ${s.grid ? "світло є" : "світла немає"}`;
   });
+  let station = null;
   await attempt("Станція", async () => {
-    const r = await readStation(env);
+    const r = station = await readStation(env);
     if (!r.online) return "не в мережі";
     const extra = r.socExtra === undefined ? "даних немає"
       : `${r.socExtra}%, віддає ${r.extraOut} Вт, отримує ${r.extraIn} Вт, ${r.extraTemp} °C`;
@@ -852,6 +961,16 @@ async function check(env, q) {
     const plan = await readSchedule(env, Date.now());
     return [returnLine(plan), nextLine(plan)].filter(Boolean)[0] ?? "підключено, найближчих відключень немає";
   });
+  if (station?.online) {
+    await attempt("Автозарядка", async () => {
+      const now = Date.now();
+      const { auto } = await loadState(env);
+      const target = chargeTarget(station, chargeMax(env), await schedule(env, now), now);
+      const state = !env.AUTO_CHARGE ? "вимкнено, AUTO_CHARGE не задано"
+        : auto?.paused ? "на паузі до наступного відключення" : `увімкнено, максимум ${chargeMax(env)} Вт`;
+      return `${state}; на станції зараз ${station.chargeWatts ?? "?"} Вт, за правилами було б ${target.watts} Вт (${target.reason})`;
+    });
+  }
   if (q.has("stats")) {
     await attempt("Місяць", async () => {
       const now = Date.now();
