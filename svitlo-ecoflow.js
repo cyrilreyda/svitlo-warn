@@ -10,7 +10,10 @@
 //   Secret  CHECK_KEY                                довгий випадковий ключ для сторінки перевірки
 //   Secret  SVITLOBOT_KEY                            ключ каналу Світлобота; без нього сигнал не надсилається
 //   Text    ECOFLOW_SN                               серійний номер, лише якщо станцій кілька
-// Прив'язка D1 (Bindings): змінна DB, окрема база.
+// Прив'язки D1 (Bindings):
+//   DB            окрема база цього воркера
+//   SCHEDULE_DB   (необов'язково) база svitlo-warn, звідси лише читаємо графік відключень
+// Команда /ecoflow: svitlo-warn звертається сюди через Service binding, див. report().
 
 import { connect } from "cloudflare:sockets";
 
@@ -24,6 +27,13 @@ const TEXT = {
   stale: "⚪️ EcoFlow: дані станції давно не змінюються, статус світла може бути хибним. Відкрийте застосунок EcoFlow на хвилину.",
   failed: (e) => `⚪️ EcoFlow: не отримую даних. ${e}`,
   restored: "⚪️ EcoFlow: зв'язок зі станцією відновлено.",
+  low: (r, plan) => lines("🪫 EcoFlow: низький заряд", battery(r),
+    r.minSoc > 0 && `Станція вимкне розетки на ${r.minSoc}%`, plan),
+  heavy: (r, min) => `🔌 EcoFlow: велике навантаження, ${r.outWatts} Вт`
+    + (min ? `\nЯкщо не зменшити, заряду вистачить приблизно на ${duration(min * MINUTE)}` : ""),
+  charge: (r, now, plan) => lines(
+    `🔋 EcoFlow: зараз ${r.soc}%, до ${r.maxSoc}% зарядиться приблизно за ${duration(r.toFull * MINUTE)} (о ${clock(now + r.toFull * MINUTE)})`, plan),
+  notCharging: (r) => `⚠️ EcoFlow: світло є, але станція, схоже, не заряджається. На вході ${r.acIn} Вт, навантаження ${r.outWatts} Вт, заряд ${r.soc}%.`,
   pingFailed: (e) => `⚪️ EcoFlow: Світлобот не приймає сигнал. ${e}`,
   pingRestored: "⚪️ EcoFlow: Світлобот знову приймає сигнал.",
 };
@@ -33,6 +43,13 @@ const CONFIRM = 2;        // скільки перевірок поспіль м
 const OFFLINE_RUNS = 5;   // хвилин без зв'язку зі станцією до попередження
 const FAILED_RUNS = 10;   // хвилин помилок API до попередження
 const STALE_RUNS = 20;    // хвилин незмінних даних до попередження
+const LOW_LEVELS = [20, 10];  // на яких відсотках заряду попереджати
+const HEAVY_WATTS = 700;      // від якого навантаження попереджати, коли світла немає
+const HEAVY_REPEAT_MIN = 30;  // не повторювати це попередження частіше, хвилин
+const CHARGE_AFTER_RUNS = 5;  // через скільки хвилин після появи світла прогнозувати зарядку
+const EFFICIENCY = 0.85;      // частка ємності, яка доходить до розеток
+const SUMMARY_HOUR = 9;       // о котрій годині 1 числа надсилати підсумки місяця
+const MINUTE = 60000;
 const PING_AT_MS = 25000; // секунда хвилини для сигналу Світлоботу, щоб інтервал був рівним
 const MQTT_WAIT_MS = 15000;
 const TIME_ZONE = "Europe/Kiev";
@@ -47,7 +64,11 @@ export default {
   },
 
   async fetch(request, env) {
-    const q = new URL(request.url).searchParams;
+    const url = new URL(request.url);
+    // Таке ім'я хоста можливе лише через Service binding, з інтернету сюди не потрапити.
+    if (url.hostname === "ecoflow.internal") return new Response(await report(env));
+
+    const q = url.searchParams;
     if (!env.CHECK_KEY || q.get("key") !== env.CHECK_KEY) {
       return new Response("Not found", { status: 404 });
     }
@@ -68,6 +89,8 @@ async function tick(env, startedAt) {
     r.frozen = r.online && r.messages === 0 && r.fingerprint === s.fingerprint;
     lightSeen = r.online && r.grid && !r.frozen;
     await step(env, s, r);
+    remember(s, r);
+    if (r.online && !r.frozen && s.grid === r.grid) await notices(env, s, r);
   } catch (e) {
     // Сюди потрапляють збої EcoFlow і Telegram. Стан світла не змінюємо.
     console.error(e.message);
@@ -76,6 +99,7 @@ async function tick(env, startedAt) {
       await warn(env, s, TEXT.failed(e.message));
     }
   }
+  await attemptQuietly("підсумки місяця", () => monthly(env, s, Date.now()));
   await saveState(env, s);
 
   if (env.SVITLOBOT_KEY && lightSeen) {
@@ -129,6 +153,7 @@ async function step(env, s, r) {
         .bind(new Date(s.offAt).toISOString(), new Date(at).toISOString()).run();
     }
     s.offAt = null;
+    s.chargeRuns = 0;
   } else {
     await telegram(env, TEXT.off(r, at));
     s.offAt = at;
@@ -144,6 +169,229 @@ async function warn(env, s, text) {
   } catch (e) {
     console.error(e.message);
   }
+}
+
+// ---------- Додаткові сповіщення ----------
+
+async function attemptQuietly(name, fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    console.error(`${name}: ${e.message}`);
+    return null;
+  }
+}
+
+// Останні показники для команди /ecoflow і підсумків місяця.
+function remember(s, r) {
+  if (!r.online || r.frozen) return;
+  const { fingerprint, messages, mqttError, frozen, ...values } = r;
+  s.last = { at: Date.now(), ...values };
+}
+
+// Кроки незалежні: помилка в одному не блокує решту, а позначка «надіслано» ставиться після відправки.
+async function notices(env, s, r) {
+  const now = Date.now();
+  await attemptQuietly("низький заряд", () => lowBattery(env, s, r, now));
+  await attemptQuietly("навантаження", () => heavyLoad(env, s, r, now));
+  await attemptQuietly("прогноз зарядки", () => chargeForecast(env, s, r, now));
+}
+
+async function lowBattery(env, s, r, now) {
+  if (r.grid) {
+    s.lowSent = null;
+    return;
+  }
+  // Якщо станція налаштована вимикатися раніше нуля, попереджаємо відповідно раніше.
+  const levels = LOW_LEVELS.map((level, i) => Math.max(level, r.minSoc + (i === 0 ? 10 : 5)));
+  const level = levels.filter((l) => r.soc <= l).pop();
+  if (level === undefined || (s.lowSent != null && s.lowSent <= level)) return;
+  await telegram(env, TEXT.low(r, returnLine(await schedule(env, now))));
+  s.lowSent = level;
+}
+
+async function heavyLoad(env, s, r, now) {
+  if (r.grid || !(r.outWatts >= HEAVY_WATTS)) return;
+  if (s.heavyAt && now - s.heavyAt < HEAVY_REPEAT_MIN * MINUTE) return;
+  await telegram(env, TEXT.heavy(r, minutesAtLoad(r)));
+  s.heavyAt = now;
+}
+
+// Прогноз самої станції реагує на стрибок навантаження із запізненням, тому рахуємо від ємності.
+function minutesAtLoad(r) {
+  if (!r.capacityWh) return r.remain;
+  const wh = r.capacityWh * Math.max(0, r.soc - r.minSoc) / 100 * EFFICIENCY;
+  return Math.round(wh / r.outWatts * 60);
+}
+
+async function chargeForecast(env, s, r, now) {
+  if (!r.grid) s.chargeRuns = null;
+  if (s.chargeRuns == null) return;
+  s.chargeRuns += 1;
+  if (r.soc >= r.maxSoc - 2) {
+    s.chargeRuns = null;
+  } else if (s.chargeRuns >= CHARGE_AFTER_RUNS && r.toFull) {
+    await telegram(env, TEXT.charge(r, now, chargePlan(r, now, await schedule(env, now))));
+    s.chargeRuns = null;
+  } else if (s.chargeRuns >= CHARGE_AFTER_RUNS * 3) {
+    if (r.acIn - r.outWatts < 30) await telegram(env, TEXT.notCharging(r));
+    s.chargeRuns = null;
+  }
+}
+
+function chargePlan(r, now, plan) {
+  if (plan?.emergency) return "Діє аварійний режим, графіка немає";
+  if (!plan?.next) return "";
+  const minutes = (plan.next.start - now) / MINUTE;
+  const soc = Math.round(r.soc + (r.maxSoc - r.soc) * minutes / r.toFull);
+  return `${nextLine(plan)}: ${minutes >= r.toFull
+    ? "встигне зарядитися повністю" : `встигне приблизно до ${soc}%`}`;
+}
+
+// ---------- Графік зі svitlo-warn ----------
+
+async function readSchedule(env, now) {
+  const [events, modes] = await env.SCHEDULE_DB.batch([
+    env.SCHEDULE_DB.prepare(
+      "SELECT start_ms, end_ms, maybe FROM cal_events WHERE end_ms > ? ORDER BY start_ms LIMIT 30").bind(now),
+    env.SCHEDULE_DB.prepare("SELECT mode FROM power_mode"),
+  ]);
+  if (modes.results.some((m) => m.mode === "emergency")) return { emergency: true };
+
+  // У базі відключення через північ розбите на дві події.
+  const outages = [];
+  for (const { start_ms: start, end_ms: end, maybe } of events.results) {
+    const prev = outages.at(-1);
+    if (prev && prev.end === start && prev.maybe === !!maybe) prev.end = end;
+    else outages.push({ start, end, maybe: !!maybe });
+  }
+  return { current: outages.find((o) => o.start <= now), next: outages.find((o) => o.start > now) };
+}
+
+async function schedule(env, now) {
+  return env.SCHEDULE_DB ? attemptQuietly("графік", () => readSchedule(env, now)) : null;
+}
+
+function returnLine(plan) {
+  if (plan?.emergency) return "Діє аварійний режим, графіка немає";
+  if (!plan?.current) return "";
+  const at = clock(plan.current.end);
+  return `За графіком світло о ${at}${at === "00:00" ? ", але графік на наступну добу може це змінити" : ""}`;
+}
+
+function nextLine(plan) {
+  if (plan?.emergency) return "Діє аварійний режим, графіка немає";
+  if (!plan?.next) return "";
+  const { start, end, maybe } = plan.next;
+  return `Наступне ${maybe ? "можливе " : ""}відключення за графіком ${clock(start)}–${clock(end)}`;
+}
+
+// ---------- Команда /ecoflow ----------
+
+async function report(env) {
+  const now = Date.now();
+  const s = await loadState(env);
+  const r = s.last;
+  if (!r) return "EcoFlow: даних ще немає.";
+
+  const plan = await schedule(env, now);
+  const old = now - r.at > 5 * MINUTE;
+  const text = lines(
+    `🔋 EcoFlow, станом на ${clock(r.at)}`,
+    old && `⚠️ Дані застаріли, їм уже ${duration(now - r.at)}`,
+    r.grid ? "Світло є" : `Світла немає${s.offAt ? ` з ${clock(s.offAt)}, уже ${duration(now - s.offAt)}` : ""}`,
+    battery(r),
+    r.grid && r.toFull && r.soc < r.maxSoc - 2 && `До ${r.maxSoc}% зарядиться приблизно за ${duration(r.toFull * MINUTE)}`,
+    r.grid ? nextLine(plan) : returnLine(plan),
+    ...healthLines(r.health),
+  );
+  return text.replace(/[<>&]/g, ""); // svitlo-warn надсилає текст як HTML
+}
+
+// ---------- Підсумки місяця ----------
+
+const MONTHS = ["січень", "лютий", "березень", "квітень", "травень", "червень",
+  "липень", "серпень", "вересень", "жовтень", "листопад", "грудень"];
+
+async function monthly(env, s, now) {
+  s.trackedSince ??= now;
+  const { month, hour } = kyivNow(now);
+
+  // На початку місяця запам'ятовуємо стан батарей, щоб потім порівняти.
+  if (s.month !== month && s.last?.health) {
+    await env.DB.prepare("INSERT OR IGNORE INTO battery_log (month, json) VALUES (?, ?)")
+      .bind(month, JSON.stringify(s.last.health)).run();
+    if (s.month) s.summaryFor = s.month;
+    s.month = month;
+  }
+
+  if (!s.summaryFor || hour < SUMMARY_HOUR) return;
+  const [, end] = monthBounds(s.summaryFor);
+  // Перший неповний місяць менш ніж із тижнем спостережень пропускаємо.
+  if (end - s.trackedSince >= 7 * 24 * 60 * MINUTE) {
+    await telegram(env, await monthSummary(env, s, s.summaryFor, now));
+  }
+  s.summaryFor = null;
+}
+
+async function monthSummary(env, s, month, now) {
+  const [monthStart, monthEnd] = monthBounds(month);
+  const from = Math.max(monthStart, s.trackedSince ?? monthStart);
+  const to = Math.min(monthEnd, now);
+  const iso = (ms) => new Date(ms).toISOString();
+  const { results } = await env.DB.prepare("SELECT off_at, on_at FROM outages WHERE on_at > ? AND off_at < ?")
+    .bind(iso(from), iso(to)).all();
+  const outages = results.map((o) => [Date.parse(o.off_at), Date.parse(o.on_at)]);
+  if (s.offAt && s.offAt < to) outages.push([s.offAt, now]);
+  const lengths = outages.map(([a, b]) => Math.min(b, to) - Math.max(a, from));
+  const total = lengths.reduce((a, b) => a + b, 0);
+
+  const logs = await env.DB.prepare("SELECT month, json FROM battery_log WHERE month >= ? ORDER BY month LIMIT 2").bind(month).all();
+  const log = Object.fromEntries(logs.results.map((l) => [l.month, JSON.parse(l.json)]));
+  const before = log[month];
+  const after = logs.results[1] ? log[logs.results[1].month] : s.last?.health;
+
+  const [y, m] = month.split("-").map(Number);
+  return lines(
+    `📊 EcoFlow: підсумки за ${MONTHS[m - 1]} ${y}`,
+    from > monthStart && `Спостереження з ${dayMonth(from)}`,
+    lengths.length
+      ? `Без світла: ${duration(total)} (${Math.round(total / (to - from) * 100)}% часу), відключень: ${lengths.length}`
+      : "Відключень не було",
+    lengths.length > 1 && `Найдовше: ${duration(Math.max(...lengths))}`,
+    ...healthLines(after, before),
+  );
+}
+
+function healthLines(health, before) {
+  return [["main", "Станція"], ["extra", "Додаткова"]].map(([k, name]) => {
+    const h = health?.[k];
+    if (!h || h.cycles === undefined) return "";
+    const was = before?.[k];
+    const grew = was ? h.cycles - was.cycles : 0;
+    const change = (now, then) => (then && then !== now ? ` (було ${then}%)` : "");
+    return `${name}: циклів ${h.cycles}${grew > 0 ? ` (+${grew} за місяць)` : ""}`
+      + (h.soh ? `, здоров'я ${h.soh}%${change(h.soh, was?.soh)}` : "")
+      + (h.capacity ? `, ємність ${h.capacity}%${change(h.capacity, was?.capacity)}` : "");
+  });
+}
+
+function kyivNow(ms) {
+  const p = Object.fromEntries(FMT_PARTS.formatToParts(ms).map((x) => [x.type, x.value]));
+  return { month: `${p.year}-${p.month}`, day: Number(p.day), hour: Number(p.hour) };
+}
+
+function dayMonth(ms) {
+  const { month, day } = kyivNow(ms);
+  return `${String(day).padStart(2, "0")}.${month.slice(5)}`;
+}
+
+function monthBounds(month) {
+  const [y, m] = month.split("-").map(Number);
+  // Північ за Києвом: UTC+2 взимку, UTC+3 влітку.
+  const midnight = (year, index) => [2, 3].map((h) => Date.UTC(year, index, 1) - h * 60 * MINUTE)
+    .find((ms) => kyivNow(ms).hour === 0);
+  return [midnight(y, m - 1), midnight(y, m)];
 }
 
 // ---------- Світлобот ----------
@@ -221,7 +469,11 @@ async function readStation(env) {
     grid: millivolts / 1000 > GRID_VOLTS,
     volts: Math.round(millivolts / 1000),
     ...charge(v),
-    remain: v["bms_emsStatus.dsgRemainTime"],
+    remain: forecast(v["bms_emsStatus.dsgRemainTime"]),
+    toFull: forecast(v["bms_emsStatus.chgRemainTime"]),
+    minSoc: v["bms_emsStatus.minDsgSoc"] ?? 0,
+    maxSoc: v["bms_emsStatus.maxChargeSoc"] ?? 100,
+    acIn: v["inv.inputWatts"],
     outWatts: v["pd.wattsOutSum"],
     messages: live.messages,
     mqttError,
@@ -230,13 +482,32 @@ async function readStation(env) {
   };
 }
 
+// Коли прогнозу немає, станція повертає 0 або число близько 5939–5999.
+function forecast(minutes) {
+  return minutes > 0 && minutes < 5900 ? minutes : null;
+}
+
+function health(v, prefix) {
+  const design = v[`${prefix}.designCap`];
+  const full = v[`${prefix}.fullCap`];
+  return {
+    cycles: v[`${prefix}.cycles`],
+    soh: v[`${prefix}.soh`],
+    capacity: design && full ? Math.round(full / design * 100) : undefined,
+  };
+}
+
+// fullCap у мА·год, номінальна напруга батарей 51,2 В.
+const wattHours = (v, prefix) => (v[`${prefix}.fullCap`] ?? 0) / 1000 * 51.2;
+
 // pd.soc і bms_bmsStatus.soc описують лише батарею самої станції.
 // Загальний заряд, як на екрані й у застосунку, лежить у bms_emsStatus.
 function charge(v) {
   const main = v["bms_bmsStatus.f32ShowSoc"] ?? v["bms_bmsStatus.soc"] ?? v["pd.soc"];
   const slave = ["bms_slave", "bms_slave_bmsSlaveStatus_1"].find((p) => v[`${p}.soc`] !== undefined);
   let total = v["bms_emsStatus.f32LcdShowSoc"] ?? v["bms_emsStatus.lcdShowSoc"];
-  if (!slave) return { soc: Math.round(total ?? main) };
+  const own = { capacityWh: wattHours(v, "bms_bmsStatus"), health: { main: health(v, "bms_bmsStatus") } };
+  if (!slave) return { ...own, soc: Math.round(total ?? main) };
 
   const extra = v[`${slave}.f32ShowSoc`] ?? v[`${slave}.soc`];
   if (total === undefined) {
@@ -245,6 +516,8 @@ function charge(v) {
     total = (main * mainCap + extra * extraCap) / (mainCap + extraCap);
   }
   return {
+    capacityWh: own.capacityWh && wattHours(v, slave) ? own.capacityWh + wattHours(v, slave) : 0,
+    health: { ...own.health, extra: health(v, slave) },
     soc: Math.round(total), socMain: Math.round(main), socExtra: Math.round(extra),
     extraOut: v[`${slave}.outputWatts`], extraIn: v[`${slave}.inputWatts`], extraTemp: v[`${slave}.temp`],
   };
@@ -410,6 +683,7 @@ async function loadState(env) {
   await env.DB.batch([
     env.DB.prepare("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, json TEXT NOT NULL)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS outages (off_at TEXT NOT NULL, on_at TEXT NOT NULL)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS battery_log (month TEXT PRIMARY KEY, json TEXT NOT NULL)"),
   ]);
   const row = await env.DB.prepare("SELECT json FROM state WHERE id = 1").first();
   return row ? JSON.parse(row.json) : {};
@@ -455,6 +729,17 @@ async function check(env, q) {
     const { pingAt } = await loadState(env);
     return `ключ прийнято, останній сигнал ${pingAt ? "о " + clock(pingAt) : "ще не надсилався"}\n  ${text}`;
   });
+  await attempt("Графік", async () => {
+    if (!env.SCHEDULE_DB) return "вимкнено, прив'язки SCHEDULE_DB немає";
+    const plan = await readSchedule(env, Date.now());
+    return [returnLine(plan), nextLine(plan)].filter(Boolean)[0] ?? "підключено, найближчих відключень немає";
+  });
+  if (q.has("stats")) {
+    await attempt("Місяць", async () => {
+      const now = Date.now();
+      return "\n" + await monthSummary(env, await loadState(env), kyivNow(now).month, now);
+    });
+  }
   if (q.has("send")) {
     await attempt("Telegram", async () => {
       await telegram(env, "✅ EcoFlow: перевірка, повідомлення доходять.");
@@ -466,18 +751,29 @@ async function check(env, q) {
 
 // ---------- Форматування ----------
 
+const FMT_CLOCK = new Intl.DateTimeFormat("uk-UA", { timeZone: TIME_ZONE, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const FMT_PARTS = new Intl.DateTimeFormat("en-GB", {
+  timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23",
+});
+
+function lines(...parts) {
+  return parts.filter(Boolean).join("\n");
+}
+
 function battery(r) {
-  const time = !r.grid && r.remain > 0 && r.remain < 5999 ? `, вистачить приблизно на ${duration(r.remain * 60000)}` : "";
   const parts = r.socExtra === undefined ? "" : ` (станція ${r.socMain}%, додаткова ${r.socExtra}%)`;
+  const time = !r.grid && r.remain ? `, вистачить приблизно на ${duration(r.remain * MINUTE)}` : "";
   return `Заряд ${r.soc}%${parts}, навантаження ${r.outWatts} Вт${time}`;
 }
 
 function clock(ms) {
-  return new Date(ms).toLocaleTimeString("uk-UA", { timeZone: TIME_ZONE, hour: "2-digit", minute: "2-digit" });
+  return FMT_CLOCK.format(ms);
 }
 
 function duration(ms) {
-  const min = Math.max(1, Math.round(ms / 60000));
+  const min = Math.max(1, Math.round(ms / MINUTE));
   const h = Math.floor(min / 60);
-  return h ? `${h} год ${min % 60} хв` : `${min} хв`;
+  const rest = min % 60;
+  if (!h) return `${min} хв`;
+  return rest ? `${h} год ${rest} хв` : `${h} год`;
 }
