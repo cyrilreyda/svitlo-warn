@@ -303,9 +303,15 @@ async function report(env) {
     battery(r),
     r.grid && r.toFull && r.soc < r.maxSoc - 2 && `До ${r.maxSoc}% зарядиться приблизно за ${duration(r.toFull * MINUTE)}`,
     r.grid ? nextLine(plan) : returnLine(plan),
+    temperatureLine(r),
     ...healthLines(r.health),
   );
   return text.replace(/[<>&]/g, ""); // svitlo-warn надсилає текст як HTML
+}
+
+function temperatureLine(r) {
+  const parts = [["станція", r.mainTemp], ["додаткова", r.extraTemp]].filter(([, t]) => t !== undefined);
+  return parts.length ? `Температура: ${parts.map(([name, t]) => `${name} ${t} °C`).join(", ")}` : "";
 }
 
 // ---------- Підсумки місяця ----------
@@ -474,6 +480,7 @@ async function readStation(env) {
     minSoc: v["bms_emsStatus.minDsgSoc"] ?? 0,
     maxSoc: v["bms_emsStatus.maxChargeSoc"] ?? 100,
     acIn: v["inv.inputWatts"],
+    mainTemp: v["bms_bmsStatus.temp"],
     outWatts: load(v),
     messages: live.messages,
     mqttError,
@@ -723,6 +730,7 @@ async function check(env, q) {
     const extra = r.socExtra === undefined ? "даних немає"
       : `${r.socExtra}%, віддає ${r.extraOut} Вт, отримує ${r.extraIn} Вт, ${r.extraTemp} °C`;
     return `${r.grid ? "світло є" : "світла немає"}, на вході ${r.volts} В, ${battery(r)}`
+      + `\nОсновна батарея: ${r.socMain ?? r.soc}%, ${r.mainTemp ?? "?"} °C`
       + `\nДодаткова батарея: ${extra}`
       + `\nСвіжі дані з MQTT: ${r.mqttError ? "ПОМИЛКА, " + r.mqttError : r.messages + " повідомл."}`;
   });
