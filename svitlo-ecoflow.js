@@ -225,15 +225,49 @@ async function heavyLoad(env, s, r, now) {
 
 // ---------- Журнал і власний прогноз ----------
 
+// Стовпці журналу. Лічильники енергії (Вт·год) і залишок ємності (мА·год) станція накопичує сама,
+// тому вони враховують і короткі стрибки навантаження між щохвилинними перевірками.
+const LOG_COLUMNS = {
+  grid: (r) => Number(r.grid),
+  soc: (r) => r.exact.soc,
+  soc_main: (r) => r.exact.main,
+  soc_extra: (r) => r.exact.extra,
+  load: (r) => r.outWatts,
+  extra_out: (r) => r.extraOut,
+  vol_main: (r) => r.exact.volMain,
+  vol_extra: (r) => r.exact.volExtra,
+  temp_main: (r) => r.mainTemp,
+  temp_extra: (r) => r.extraTemp,
+  station_min: (r) => r.remain,
+  ac_out_wh: (r) => r.counters.acOut,
+  dc_out_wh: (r) => r.counters.dcOut,
+  ac_in_wh: (r) => r.counters.acIn,
+  cap_main: (r) => r.exact.capMain,
+  cap_extra: (r) => r.exact.capExtra,
+};
+
 async function writeLog(env, r, now) {
-  await env.DB.batch([
-    env.DB.prepare(`INSERT OR REPLACE INTO readings
-      (at, grid, soc, soc_main, soc_extra, load, extra_out, vol_main, vol_extra, temp_main, temp_extra, station_min)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(...[now, Number(r.grid), r.exact.soc, r.exact.main, r.exact.extra, r.outWatts, r.extraOut,
-        r.exact.volMain, r.exact.volExtra, r.mainTemp, r.extraTemp, r.remain].map((x) => x ?? null)),
+  const names = Object.keys(LOG_COLUMNS);
+  const values = Object.values(LOG_COLUMNS).map((get) => get(r) ?? null);
+  const write = () => env.DB.batch([
+    env.DB.prepare(`INSERT OR REPLACE INTO readings (at, ${names.join(", ")}) VALUES (?${", ?".repeat(names.length)})`)
+      .bind(now, ...values),
     env.DB.prepare("DELETE FROM readings WHERE at < ?").bind(now - LOG_DAYS * 24 * 60 * MINUTE),
   ]);
+  try {
+    await write();
+  } catch {
+    await addLogColumns(env); // таблиця від попередньої версії
+    await write();
+  }
+}
+
+async function addLogColumns(env) {
+  const { results } = await env.DB.prepare("PRAGMA table_info(readings)").all();
+  const have = new Set(results.map((c) => c.name));
+  for (const name of Object.keys(LOG_COLUMNS)) {
+    if (!have.has(name)) await env.DB.prepare(`ALTER TABLE readings ADD COLUMN ${name} REAL`).run();
+  }
 }
 
 // Скільки Вт·год станція насправді віддає на 1% заряду. Прогноз самої станції виявився завищеним,
@@ -533,6 +567,7 @@ async function readStation(env) {
     maxSoc: v["bms_emsStatus.maxChargeSoc"] ?? 100,
     acIn: v["inv.inputWatts"],
     mainTemp: v["bms_bmsStatus.temp"],
+    counters: { acOut: v["pd.dsgPowerAC"], dcOut: v["pd.dsgPowerDC"], acIn: v["pd.chgPowerAC"] },
     outWatts: load(v),
     messages: live.messages,
     mqttError,
@@ -572,7 +607,7 @@ function charge(v) {
   const slave = ["bms_slave", "bms_slave_bmsSlaveStatus_1"].find((p) => v[`${p}.soc`] !== undefined);
   let total = v["bms_emsStatus.f32LcdShowSoc"] ?? v["bms_emsStatus.lcdShowSoc"];
   const own = { capacityWh: wattHours(v, "bms_bmsStatus"), health: { main: health(v, "bms_bmsStatus") } };
-  const exact = { main, volMain: v["bms_bmsStatus.vol"] };
+  const exact = { main, volMain: v["bms_bmsStatus.vol"], capMain: v["bms_bmsStatus.remainCap"] };
   if (!slave) return { ...own, exact: { ...exact, soc: total ?? main }, soc: Math.round(total ?? main) };
 
   const extra = v[`${slave}.f32ShowSoc`] ?? v[`${slave}.soc`];
@@ -584,7 +619,7 @@ function charge(v) {
   return {
     capacityWh: own.capacityWh && wattHours(v, slave) ? own.capacityWh + wattHours(v, slave) : 0,
     health: { ...own.health, extra: health(v, slave) },
-    exact: { ...exact, soc: total, extra, volExtra: v[`${slave}.vol`] },
+    exact: { ...exact, soc: total, extra, volExtra: v[`${slave}.vol`], capExtra: v[`${slave}.remainCap`] },
     soc: Math.round(total), socMain: Math.round(main), socExtra: Math.round(extra),
     extraOut: v[`${slave}.outputWatts`], extraIn: v[`${slave}.inputWatts`], extraTemp: v[`${slave}.temp`],
   };
@@ -750,8 +785,8 @@ async function loadState(env) {
   await env.DB.batch([
     env.DB.prepare("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, json TEXT NOT NULL)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS outages (off_at TEXT NOT NULL, on_at TEXT NOT NULL)"),
-    env.DB.prepare(`CREATE TABLE IF NOT EXISTS readings (at INTEGER PRIMARY KEY, grid INTEGER, soc REAL, soc_main REAL,
-      soc_extra REAL, load REAL, extra_out REAL, vol_main REAL, vol_extra REAL, temp_main REAL, temp_extra REAL, station_min REAL)`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS readings (at INTEGER PRIMARY KEY, ${
+      Object.keys(LOG_COLUMNS).map((c) => `${c} REAL`).join(", ")})`),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS battery_log (month TEXT PRIMARY KEY, json TEXT NOT NULL)"),
   ]);
   const row = await env.DB.prepare("SELECT json FROM state WHERE id = 1").first();
@@ -768,7 +803,8 @@ async function saveState(env, s) {
 // Журнал у форматі CSV; рядки складає сама база, щоб не витрачати процесорний час воркера.
 async function logCsv(env, days) {
   await loadState(env); // створює таблиці
-  const cols = ["grid", "soc", "soc_main", "soc_extra", "load", "extra_out", "vol_main", "vol_extra", "temp_main", "temp_extra", "station_min"];
+  await addLogColumns(env);
+  const cols = Object.keys(LOG_COLUMNS);
   const row = await env.DB.prepare(`SELECT group_concat(line, char(10)) AS csv FROM (SELECT
     strftime('%Y-%m-%dT%H:%M:%SZ', at / 1000, 'unixepoch') || ',' || ${cols.map((c) => `ifnull(${c}, '')`).join(" || ',' || ")} AS line
     FROM readings WHERE at > ? ORDER BY at)`).bind(Date.now() - days * 24 * 60 * MINUTE).first();
@@ -799,6 +835,7 @@ async function check(env, q) {
     return `${r.grid ? "світло є" : "світла немає"}, на вході ${r.volts} В, ${battery(r)}`
       + `\nОсновна батарея: ${r.socMain ?? r.soc}%, ${r.mainTemp ?? "?"} °C`
       + `\nДодаткова батарея: ${extra}`
+      + `\nЛічильники, Вт·год: розетки ${r.counters.acOut ?? "?"}, USB і авто ${r.counters.dcOut ?? "?"}, отримано від мережі ${r.counters.acIn ?? "?"}`
       + `\nСвіжі дані з MQTT: ${r.mqttError ? "ПОМИЛКА, " + r.mqttError : r.messages + " повідомл."}`;
   });
   await attempt("Світлобот", async () => {
