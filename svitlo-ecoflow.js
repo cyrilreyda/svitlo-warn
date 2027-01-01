@@ -57,7 +57,8 @@ const CHARGE_FAST_BELOW = 50; // нижче цього заряду, %, завж
 const CHARGE_RESERVE_MIN = 60; // за скільки хвилин до відключення станція має бути повною
 const CHARGE_LOWER_MIN = 30;  // не зменшувати потужність частіше, хвилин
 const EFFICIENCY = 0.85;      // частка ємності, яка доходить до розеток
-const WINDOW_MIN = 45;        // за скільки останніх хвилин оцінювати фактичний розряд
+const WINDOW_MIN = 360;       // за скільки останніх хвилин відключення оцінювати фактичний розряд
+const TRUST_PERCENT = 20;     // після скількох відсотків розряду повністю довіряти виміряному
 const LOG_DAYS = 90;          // скільки днів зберігати щохвилинні показники
 const SUMMARY_HOUR = 9;       // о котрій годині 1 числа надсилати підсумки місяця
 const MINUTE = 60000;
@@ -283,10 +284,17 @@ async function addLogColumns(env) {
   }
 }
 
-// Скільки Вт·год станція насправді віддає на 1% заряду. Прогноз самої станції виявився завищеним,
-// бо не враховує втрат і швидкого падіння заряду наприкінці.
+// Скільки Вт·год станція насправді віддає на 1% заряду. Починаємо від ємності батарей і звичайних втрат,
+// а що глибший розряд, то більше довіряємо виміряному: перші відсотки заряду станція показує неточно.
 async function ownForecast(env, s, r, now) {
-  if (r.grid) return;
+  delete s.whPerPercent; // залишок попередньої версії
+  if (r.grid) {
+    // Відключення скінчилося: його ККД трохи уточнює початковий прогноз для наступного.
+    if (s.effNow) s.eff = 0.7 * (s.eff ?? EFFICIENCY) + 0.3 * s.effNow;
+    s.effNow = null;
+    return;
+  }
+  if (!r.capacityWh) return;
   const { results } = await env.DB.prepare("SELECT at, grid, soc, load FROM readings WHERE at > ? ORDER BY at")
     .bind(now - WINDOW_MIN * MINUTE).all();
 
@@ -298,21 +306,21 @@ async function ownForecast(env, s, r, now) {
   for (let i = 1; i < rows.length; i += 1) {
     wh += (rows[i].load + rows[i - 1].load) / 2 * (rows[i].at - rows[i - 1].at) / (60 * MINUTE);
   }
-  const minutes = (rows.at(-1).at - rows[0].at) / MINUTE;
   const used = rows[0].soc - rows.at(-1).soc;
 
-  let perPercent = s.whPerPercent;
-  if (minutes >= 10 && used >= 3 && wh > 0) {
-    perPercent = Math.min(wh / used, r.capacityWh ? r.capacityWh / 100 : Infinity);
-    // Повільне усереднення лишається на початок наступного відключення, коли своїх даних ще немає.
-    s.whPerPercent = s.whPerPercent ? s.whPerPercent * 0.98 + perPercent * 0.02 : perPercent;
+  const full = r.capacityWh / 100;
+  let eff = s.eff ?? EFFICIENCY;
+  if (used >= 3 && wh > 0) {
+    const measured = Math.min(0.95, Math.max(0.5, wh / used / full));
+    const trust = Math.min(1, used / TRUST_PERCENT);
+    eff += (measured - eff) * trust;
+    if (trust === 1) s.effNow = measured;
   }
-  if (!perPercent) return;
 
-  r.whPerPercent = perPercent;
+  r.whPerPercent = full * eff;
   const recent = rows.slice(-5);
   const load = recent.reduce((sum, x) => sum + x.load, 0) / recent.length;
-  if (load >= 20) r.own = Math.max(1, Math.round((r.exact.soc - r.minSoc) * perPercent / load * 60));
+  if (load >= 20) r.own = Math.max(1, Math.round((r.exact.soc - r.minSoc) * r.whPerPercent / load * 60));
 }
 
 // Прогноз самої станції реагує на стрибок навантаження із запізненням, тому рахуємо від ємності.
